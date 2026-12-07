@@ -29,7 +29,7 @@ docker compose down
 
 ### Available examples
 
-- `basic`: demonstrates enqueuing a job, processing it with a worker, and
-  reacting to observability events.
+- `basic`: two typed job kinds, `retry()`/`fail()` outcomes, batch and
+  deduplicated enqueue, a worker with `await using`, events, metrics and prune.
 
 Each example directory contains its own `README.md` with additional context.

@@ -1,14 +1,41 @@
-export { JobQueue } from "./job-queue.js";
+export {
+  type AnyJobDefinition,
+  defineJob,
+  exponentialBackoff,
+  fail,
+  type InputOf,
+  type JobDefinition,
+  type JobOf,
+  type PayloadOf,
+  retry,
+} from "./define-job.js";
+export {
+  DuplicateJobError,
+  JobFailedError,
+  JobTimeoutError,
+  LeaseLostError,
+  PayloadValidationError,
+  StalledJobError,
+} from "./errors.js";
+export type { StandardSchemaV1 } from "./internal/standard-schema.js";
+export {
+  type EnqueueOptions,
+  type EnqueueResult,
+  Skiplane,
+  type SkiplaneEvents,
+  type SkiplaneOptions,
+  type Worker,
+  type WorkOptions,
+} from "./skiplane.js";
 export type {
-  EnqueueOptions,
+  Backoff,
+  FailResult,
   Job,
+  JobContext,
   JobHandler,
-  JobQueueOptions,
+  JobResult,
   JobStatus,
-  QueueEventListener,
-  QueueEventName,
-  QueueEvents,
+  Queryable,
   QueueMetrics,
-  WorkerController,
-  WorkerOptions,
-} from "./job-queue.js";
+  RetryResult,
+} from "./types.js";

@@ -1,0 +1,664 @@
+import { Schema } from "effect";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+
+import {
+  DuplicateJobError,
+  defineJob,
+  exponentialBackoff,
+  fail,
+  type InputOf,
+  type Job,
+  JobFailedError,
+  JobTimeoutError,
+  LeaseLostError,
+  PayloadValidationError,
+  retry,
+  Skiplane,
+  type StandardSchemaV1,
+  StalledJobError,
+} from "../src/index.js";
+import { makeSkiplane, row, tableName, wait, waitFor } from "./helpers.js";
+import { testPool } from "./setup.js";
+
+const Email: StandardSchemaV1<{ to: string }, { to: string }> = {
+  "~standard": {
+    version: 1,
+    vendor: "test",
+    validate: (v) =>
+      typeof (v as { to?: unknown })?.to === "string" && (v as { to: string }).to.includes("@")
+        ? { value: v as { to: string } }
+        : { issues: [{ message: "invalid email", path: ["to"] }] },
+  },
+};
+
+const noop = defineJob("noop", { handler: async () => {} });
+
+describe("types", () => {
+  it("infers payloads from schemas and handler annotations", () => {
+    const email = defineJob("email", { schema: Email, handler: async (job) => {
+      expectTypeOf(job.payload).toEqualTypeOf<{ to: string }>();
+      expectTypeOf(job.kind).toEqualTypeOf<"email">();
+    } });
+    const report = defineJob("report", {
+      handler: async (_job: Job<{ accountId: string }>) => {},
+    });
+    const s = new Skiplane({ pool: testPool, jobs: [email, report] });
+
+    expectTypeOf(s.enqueue).toBeCallableWith(email, { to: "a@b.c" });
+    expectTypeOf(s.enqueue).toBeCallableWith("report", { accountId: "x" });
+    // @ts-expect-error wrong payload for kind
+    void s.enqueue("report", { to: "a@b.c" }).catch(() => {});
+    // @ts-expect-error unknown kind
+    void s.enqueue("nope", {}).catch(() => {});
+    // @ts-expect-error definition not registered
+    void s.enqueue(noop, undefined).catch(() => {});
+    // @ts-expect-error unknown kind for a worker
+    expect(() => s.work({ kinds: ["nope"] })).toThrow(/Unknown job kind/);
+
+    s.on("jobCompleted", ({ job }) => {
+      if (job.kind === "report") expectTypeOf(job.payload).toEqualTypeOf<{ accountId: string }>();
+    });
+  });
+
+  it("uses the schema output type for handlers and the input type for enqueue", () => {
+    const reminder = defineJob("reminder", {
+      schema: Schema.toStandardSchemaV1(Schema.Struct({ at: Schema.DateFromString })),
+      handler: async (job) => {
+        expectTypeOf(job.payload.at).toEqualTypeOf<Date>();
+      },
+    });
+    expectTypeOf<InputOf<typeof reminder>>().toEqualTypeOf<{ readonly at: string }>();
+    const s = new Skiplane({ pool: testPool, jobs: [reminder] });
+    expectTypeOf(s.enqueue).toBeCallableWith(reminder, { at: "2026-01-01" });
+    // @ts-expect-error the handler type (Date) is not the input type (string)
+    void s.enqueue(reminder, { at: new Date() }).catch(() => {});
+  });
+});
+
+describe("enqueue + work", () => {
+  it("routes each kind to its handler", async () => {
+    const seen: string[] = [];
+    const a = defineJob("a", { handler: async (job: Job<{ n: number }>) => void seen.push(`a${job.payload.n}`) });
+    const b = defineJob("b", { handler: async (job: Job<{ n: number }>) => void seen.push(`b${job.payload.n}`) });
+    const s = makeSkiplane({ jobs: [a, b] });
+    s.work({ concurrency: 2 });
+    await s.enqueue(a, { n: 1 });
+    await s.enqueue("b", { n: 2 });
+    await waitFor(() => seen.length === 2);
+    expect(seen.sort()).toEqual(["a1", "b2"]);
+  });
+
+  it("only claims the kinds a worker was given", async () => {
+    const ran: string[] = [];
+    const a = defineJob("a", { handler: async () => void ran.push("a") });
+    const b = defineJob("b", { handler: async () => void ran.push("b") });
+    const table = tableName();
+    const s = makeSkiplane({ jobs: [a, b], tableName: table });
+    s.work({ kinds: ["a"] });
+    const { id } = await s.enqueue(b, undefined);
+    await s.enqueue(a, undefined);
+    await waitFor(() => ran.length === 1);
+    await wait(100);
+    expect(ran).toEqual(["a"]);
+    expect((await row(table, id)).status).toBe("queued");
+  });
+
+  it("runs higher priority first, then FIFO", async () => {
+    const order: string[] = [];
+    const job = defineJob("p", { handler: async (j: Job<string>) => void order.push(j.payload) });
+    const s = makeSkiplane({ jobs: [job] });
+    await s.enqueue(job, "low-1");
+    await s.enqueue(job, "low-2");
+    await s.enqueue(job, "high", { priority: 10 });
+    await s.enqueue(job, "neg", { priority: -1 });
+    s.work({ concurrency: 1 });
+    await waitFor(() => order.length === 4);
+    expect(order).toEqual(["high", "low-1", "low-2", "neg"]);
+  });
+
+  it("uses a definition's default priority", async () => {
+    const order: string[] = [];
+    const slow = defineJob("slow", { handler: async () => void order.push("slow") });
+    const urgent = defineJob("urgent", { priority: 5, handler: async () => void order.push("urgent") });
+    const s = makeSkiplane({ jobs: [slow, urgent] });
+    await s.enqueue(slow, undefined);
+    await s.enqueue(urgent, undefined);
+    s.work();
+    await waitFor(() => order.length === 2);
+    expect(order).toEqual(["urgent", "slow"]);
+  });
+
+  it("batches claims across concurrency slots", async () => {
+    let active = 0;
+    let peak = 0;
+    const job = defineJob("c", {
+      handler: async () => {
+        peak = Math.max(peak, ++active);
+        await wait(50);
+        active--;
+      },
+    });
+    const s = makeSkiplane({ jobs: [job] });
+    await s.enqueueMany(job, Array.from({ length: 8 }, () => undefined));
+    const claim = vi.spyOn((s as unknown as { store: { claim: (...a: unknown[]) => unknown } }).store, "claim");
+    const worker = s.work({ concurrency: 4 });
+    await waitFor(async () => (await s.metrics()).statusCounts.completed === 8);
+    expect(peak).toBe(4);
+    expect(claim.mock.calls[0]?.[1]).toBe(4); // LIMIT = free slots
+    expect(worker.activeJobs).toBe(0);
+  });
+
+  it("enqueueMany inserts in one statement and validates every payload", async () => {
+    const job = defineJob("m", { schema: Email, handler: async () => {} });
+    const s = makeSkiplane({ jobs: [job] });
+    const ids = await s.enqueueMany(job, [{ to: "a@x" }, { to: "b@x" }]);
+    expect(ids).toHaveLength(2);
+    expect((await s.metrics()).statusCounts.queued).toBe(2);
+    await expect(s.enqueueMany(job, [{ to: "c@x" }, { to: "bad" }])).rejects.toBeInstanceOf(PayloadValidationError);
+    expect((await s.metrics()).statusCounts.queued).toBe(2);
+    expect(await s.enqueueMany(job, [])).toEqual([]);
+  });
+
+  it("delays by delayMs and runAt", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    const a = await s.enqueue(noop, undefined, { delayMs: 60_000 });
+    const b = await s.enqueue(noop, undefined, { runAt: new Date(Date.now() + 60_000) });
+    const now = await s.enqueue(noop, undefined);
+    s.work();
+    await waitFor(async () => (await s.getJob(now.id))?.status === "completed");
+    expect((await s.getJob(a.id))?.status).toBe("queued");
+    expect((await s.getJob(b.id))?.status).toBe("queued");
+    await expect(s.enqueue(noop, undefined, { runAt: new Date(), delayMs: 1 })).rejects.toThrow(/either runAt or delayMs/);
+  });
+
+  it("rejects unregistered definitions at runtime", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    const impostor = defineJob("noop", { handler: async () => {} });
+    await expect(s.enqueue(impostor as typeof noop, undefined)).rejects.toThrow(/not registered/);
+    expect(() => makeSkiplane({ jobs: [noop, noop] })).toThrow(/Duplicate job name/);
+  });
+});
+
+describe("dedupe", () => {
+  it("returns the active job instead of inserting", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    const first = await s.enqueue(noop, undefined, { dedupeKey: "user:1" });
+    const second = await s.enqueue(noop, undefined, { dedupeKey: "user:1" });
+    const other = await s.enqueue(noop, undefined, { dedupeKey: "user:2" });
+    expect(first.deduplicated).toBe(false);
+    expect(second).toEqual({ id: first.id, deduplicated: true });
+    expect(other.id).not.toBe(first.id);
+  });
+
+  it("allows the same key again once the job finished", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    const first = await s.enqueue(noop, undefined, { dedupeKey: "k" });
+    s.work();
+    await waitFor(async () => (await s.getJob(first.id))?.status === "completed");
+    const again = await s.enqueue(noop, undefined, { dedupeKey: "k" });
+    expect(again.deduplicated).toBe(false);
+    expect(again.id).not.toBe(first.id);
+  });
+
+  it("gives up if the conflicting job keeps disappearing", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    await s.runMigrations();
+    const store = (s as unknown as { store: { insert: unknown; findActiveByDedupeKey: unknown } }).store;
+    store.insert = async () => ({ ids: ["x"], inserted: new Set() });
+    store.findActiveByDedupeKey = async () => null;
+    await expect(s.enqueue(noop, undefined, { dedupeKey: "k" })).rejects.toBeInstanceOf(DuplicateJobError);
+    await expect(s.enqueue(noop, undefined)).rejects.toBeInstanceOf(DuplicateJobError);
+  });
+});
+
+describe("handler results", () => {
+  it("retry() reschedules without consuming an attempt", async () => {
+    let calls = 0;
+    const job = defineJob("r", {
+      maxAttempts: 1,
+      handler: async () => (++calls < 3 ? retry({ delayMs: 5, reason: "429" }) : undefined),
+    });
+    const s = makeSkiplane({ jobs: [job] });
+    const retried: (string | null)[] = [];
+    s.on("jobRetried", ({ reason }) => retried.push(reason));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    const done = await waitFor(async () => {
+      const j = await s.getJob(id);
+      return j?.status === "completed" && j;
+    });
+    expect(calls).toBe(3);
+    expect(done.attempts).toBe(1);
+    expect(retried).toEqual(["429", "429"]);
+  });
+
+  it("retry({ countAttempt: true }) fails once attempts are exhausted", async () => {
+    const job = defineJob("r2", { maxAttempts: 2, handler: async () => retry({ countAttempt: true }) });
+    const s = makeSkiplane({ jobs: [job] });
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    const j = await waitFor(async () => {
+      const x = await s.getJob(id);
+      return x?.status === "failed" && x;
+    });
+    expect(j.attempts).toBe(2);
+    expect(j.lastError).toMatch(/JobFailedError: Retried after the last attempt/);
+  });
+
+  it("fail() fails permanently with remaining attempts", async () => {
+    let calls = 0;
+    const job = defineJob("f", { maxAttempts: 5, handler: async () => (calls++, fail("bad account")) });
+    const s = makeSkiplane({ jobs: [job] });
+    const failures: unknown[] = [];
+    s.on("jobFailed", ({ error, willRetry }) => failures.push([error, willRetry]));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(async () => (await s.getJob(id))?.status === "failed");
+    expect(calls).toBe(1);
+    const [[error, willRetry]] = failures as [[unknown, boolean]];
+    expect(error).toBeInstanceOf(JobFailedError);
+    expect(willRetry).toBe(false);
+  });
+
+  it("thrown errors back off and fail after maxAttempts", async () => {
+    const backoff = vi.fn(() => 5);
+    const job = defineJob("t", { maxAttempts: 3, backoff, handler: async () => { throw new Error("boom"); } });
+    const s = makeSkiplane({ jobs: [job] });
+    const events: boolean[] = [];
+    s.on("jobFailed", ({ willRetry }) => events.push(willRetry));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    const j = await waitFor(async () => {
+      const x = await s.getJob(id);
+      return x?.status === "failed" && x;
+    });
+    expect(j.attempts).toBe(3);
+    expect(j.lastError).toMatch(/boom/);
+    expect(events).toEqual([true, true, false]);
+    expect(backoff.mock.calls).toEqual([[1], [2]]);
+  });
+
+  it("a plain object with type 'retry' is not a result", async () => {
+    const job = defineJob("x", { handler: async () => ({ type: "retry" }) as never });
+    const s = makeSkiplane({ jobs: [job] });
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(async () => (await s.getJob(id))?.status === "completed");
+  });
+});
+
+describe("timeouts and shutdown", () => {
+  it("aborts the signal with JobTimeoutError and records it", async () => {
+    const job = defineJob("slow", {
+      timeoutMs: 30,
+      maxAttempts: 1,
+      handler: async (_j, { signal }) => {
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+      },
+    });
+    const s = makeSkiplane({ jobs: [job] });
+    const errors: unknown[] = [];
+    s.on("jobFailed", ({ error }) => errors.push(error));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    const j = await waitFor(async () => {
+      const x = await s.getJob(id);
+      return x?.status === "failed" && x;
+    });
+    expect(errors[0]).toBeInstanceOf(JobTimeoutError);
+    expect(j.lastError).toMatch(/timed out after 30ms/);
+  });
+
+  it("stop() aborts handlers and re-queues them without consuming an attempt", async () => {
+    let started = false;
+    const job = defineJob("long", {
+      maxAttempts: 1,
+      handler: async (_j, { signal }) => {
+        started = true;
+        await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+      },
+    });
+    const s = makeSkiplane({ jobs: [job] });
+    const { id } = await s.enqueue(job, undefined);
+    const worker = s.work();
+    await waitFor(() => started);
+    await worker.stop();
+    const j = await s.getJob(id);
+    expect(j?.status).toBe("queued");
+    expect(j?.attempts).toBe(0);
+    expect(j?.lastError).toBe("Interrupted by worker shutdown");
+  });
+
+  it("handlers that ignore the signal finish normally on stop()", async () => {
+    const job = defineJob("stubborn", { handler: async () => void (await wait(80)) });
+    const s = makeSkiplane({ jobs: [job] });
+    const { id } = await s.enqueue(job, undefined);
+    const worker = s.work();
+    await waitFor(() => worker.activeJobs === 1);
+    await worker.stop();
+    expect((await s.getJob(id))?.status).toBe("completed");
+  });
+
+  it("supports AbortSignal and await using", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    const ac = new AbortController();
+    const worker = s.work({ signal: ac.signal });
+    ac.abort();
+    await worker.stop();
+    {
+      await using w = s.work();
+      expect(w.activeJobs).toBe(0);
+    }
+    const pre = new AbortController();
+    pre.abort();
+    await s.work({ signal: pre.signal }).stop();
+  });
+});
+
+describe("leases", () => {
+  async function abandon(s: Skiplane<readonly [typeof noop]>, leaseMs: number) {
+    const store = (s as unknown as { store: { claim: (k: string[], n: number, l: number) => Promise<unknown[]> } }).store;
+    return store.claim(["noop"], 1, leaseMs);
+  }
+
+  it("re-queues jobs whose worker died (reaper)", async () => {
+    const s = makeSkiplane({ jobs: [noop], leaseMs: 100 });
+    const stalled: boolean[] = [];
+    s.on("jobStalled", ({ willRetry }) => stalled.push(willRetry));
+    const { id } = await s.enqueue(noop, undefined);
+    await abandon(s, 100);
+    s.work();
+    const j = await waitFor(async () => {
+      const x = await s.getJob(id);
+      return x?.status === "completed" && x;
+    });
+    expect(j.attempts).toBe(2);
+    expect(stalled).toEqual([true]);
+  });
+
+  it("fails stalled jobs that are out of attempts", async () => {
+    const s = makeSkiplane({ jobs: [noop], leaseMs: 100 });
+    const failed: unknown[] = [];
+    s.on("jobFailed", ({ error }) => failed.push(error));
+    const { id } = await s.enqueue(noop, undefined, { maxAttempts: 1 });
+    await abandon(s, 100);
+    s.work();
+    const j = await waitFor(async () => {
+      const x = await s.getJob(id);
+      return x?.status === "failed" && x;
+    });
+    expect(j.lastError).toMatch(/StalledJobError/);
+    expect(failed[0]).toBeInstanceOf(StalledJobError);
+  });
+
+  it("heartbeats keep long jobs owned", async () => {
+    let runs = 0;
+    const job = defineJob("hb", { handler: async () => void (runs++, await wait(500)) });
+    const s = makeSkiplane({ jobs: [job], leaseMs: 120 });
+    const { id } = await s.enqueue(job, undefined);
+    s.work({ concurrency: 2 });
+    s.work({ concurrency: 2 });
+    await waitFor(async () => (await s.getJob(id))?.status === "completed");
+    expect(runs).toBe(1);
+  });
+
+  it("fences writes and aborts the handler when the lease is lost", async () => {
+    const table = tableName();
+    let reason: unknown;
+    const job = defineJob("stolen", {
+      handler: async (j, { signal }) => {
+        await testPool.query(`UPDATE "${table}" SET locked_by = gen_random_uuid() WHERE id = $1`, [j.id]);
+        await waitFor(() => signal.aborted);
+        reason = signal.reason;
+      },
+    });
+    const s = makeSkiplane({ jobs: [job], tableName: table, leaseMs: 120 });
+    const errors: unknown[] = [];
+    s.on("error", ({ error }) => errors.push(error));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(() => errors.length > 0);
+    expect(reason).toBeInstanceOf(LeaseLostError);
+    expect(errors[0]).toBeInstanceOf(LeaseLostError);
+    expect((await row(table, id)).status).toBe("processing");
+  });
+});
+
+describe("LISTEN/NOTIFY", () => {
+  it("wakes idle workers immediately", async () => {
+    const done: number[] = [];
+    const job = defineJob("fast", { handler: async () => void done.push(Date.now()) });
+    const s = makeSkiplane({ jobs: [job], pollIntervalMs: 60_000 });
+    await s.runMigrations();
+    s.work();
+    await (s as unknown as { notifier: { ready(): Promise<void> } }).notifier.ready();
+    await wait(50); // let the worker go idle
+    const t0 = Date.now();
+    await s.enqueue(job, undefined);
+    await waitFor(() => done.length, 2000);
+    expect(done[0]! - t0).toBeLessThan(500);
+  });
+
+  it("delivers the notification only when the enqueuing transaction commits", async () => {
+    const done: string[] = [];
+    const job = defineJob("tx", { handler: async (j: Job<number>) => void done.push(String(j.payload)) });
+    const s = makeSkiplane({ jobs: [job], pollIntervalMs: 60_000 });
+    await s.runMigrations();
+    s.work();
+    await (s as unknown as { notifier: { ready(): Promise<void> } }).notifier.ready();
+    await wait(50);
+
+    const client = await testPool.connect();
+    try {
+      await client.query("BEGIN");
+      const rolledBack = await s.enqueue(job, 1, { client });
+      await client.query("ROLLBACK");
+      await client.query("BEGIN");
+      await s.enqueue(job, 2, { client });
+      await wait(100);
+      expect(done).toEqual([]);
+      await client.query("COMMIT");
+      await waitFor(() => done.length, 2000);
+      expect(done).toEqual(["2"]);
+      expect(await s.getJob(rolledBack.id)).toBeNull();
+    } finally {
+      client.release();
+    }
+  });
+
+  it("reconnects after the LISTEN connection is killed", async () => {
+    const done: number[] = [];
+    const job = defineJob("rc", { handler: async () => void done.push(Date.now()) });
+    const s = makeSkiplane({ jobs: [job], pollIntervalMs: 60_000 });
+    const notifier = (s as unknown as { notifier: { ready(): Promise<void>; reconnectDelayMs: number } }).notifier;
+    notifier.reconnectDelayMs = 50;
+    const errors: unknown[] = [];
+    s.on("error", ({ error }) => errors.push(error));
+    await s.runMigrations();
+    s.work();
+    await notifier.ready();
+    await wait(50);
+
+    const { channel } = (s as unknown as { store: { channel: string } }).store;
+    const killed = await testPool.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = $1",
+      [`LISTEN "${channel}"`],
+    );
+    expect(killed.rowCount).toBe(1);
+    await waitFor(() => errors.length > 0);
+    await wait(200); // reconnect
+    await notifier.ready();
+    const t0 = Date.now();
+    await s.enqueue(job, undefined);
+    await waitFor(() => done.length, 2000);
+    expect(done[0]! - t0).toBeLessThan(500);
+  });
+
+  it("falls back to polling without listen", async () => {
+    const s = makeSkiplane({ jobs: [noop], listen: false });
+    const { id } = await s.enqueue(noop, undefined);
+    s.work();
+    await waitFor(async () => (await s.getJob(id))?.status === "completed");
+  });
+});
+
+describe("schema", () => {
+  it("validates on enqueue and fails undecodable stored payloads without retrying", async () => {
+    let ran = false;
+    const job = defineJob("email", { schema: Email, handler: async () => void (ran = true) });
+    const table = tableName();
+    const s = makeSkiplane({ jobs: [job], tableName: table });
+    await expect(s.enqueue(job, { to: "nope" })).rejects.toThrow("to: invalid email");
+    const { id } = await s.enqueue(job, { to: "a@b.c" });
+    await testPool.query(`UPDATE "${table}" SET payload = '{"to":1}' WHERE id = $1`, [id]);
+    s.work();
+    const r = await waitFor(async () => {
+      const x = await row(table, id);
+      return x.status === "failed" && x;
+    });
+    expect(ran).toBe(false);
+    expect(r.attempts).toBe(1);
+  });
+
+  it("decodes Effect Schema v4 payloads for handlers and getJob", async () => {
+    const got: Date[] = [];
+    const reminder = defineJob("reminder", {
+      schema: Schema.toStandardSchemaV1(Schema.Struct({ at: Schema.DateFromString })),
+      handler: async (job) => void got.push(job.payload.at),
+    });
+    const s = makeSkiplane({ jobs: [reminder] });
+    const { id } = await s.enqueue(reminder, { at: "2026-12-24T18:00:00.000Z" });
+    const stored = await s.getJob(id);
+    expect(stored?.kind === "reminder" && stored.payload.at).toBeInstanceOf(Date);
+    s.work();
+    await waitFor(() => got.length);
+    expect(got[0]?.toISOString()).toBe("2026-12-24T18:00:00.000Z");
+  });
+});
+
+describe("admin", () => {
+  it("cancel, retry, prune, metrics", async () => {
+    const boom = defineJob("boom", { maxAttempts: 1, handler: async () => { throw new Error("x"); } });
+    const s = makeSkiplane({ jobs: [noop, boom] });
+
+    const cancelled = await s.enqueue(noop, undefined, { delayMs: 60_000 });
+    expect(await s.cancel(cancelled.id)).toBe(true);
+    expect(await s.cancel(cancelled.id)).toBe(false);
+
+    const failed = await s.enqueue(boom, undefined);
+    const ok = await s.enqueue(noop, undefined);
+    const worker = s.work();
+    await waitFor(async () => (await s.getJob(failed.id))?.status === "failed");
+    await waitFor(async () => (await s.getJob(ok.id))?.status === "completed");
+    await worker.stop();
+
+    let m = await s.metrics();
+    expect(m.statusCounts).toEqual({ queued: 0, processing: 0, completed: 1, failed: 1, cancelled: 1 });
+    expect((await s.metrics("boom")).statusCounts.failed).toBe(1);
+    expect(m.stalled).toBe(0);
+
+    expect(await s.retry(failed.id, { delayMs: 60_000 })).toBe(true);
+    expect(await s.retry(ok.id)).toBe(false);
+    const requeued = await s.getJob(failed.id);
+    expect([requeued?.status, requeued?.attempts]).toEqual(["queued", 0]);
+
+    expect(await s.prune({ olderThanMs: 60_000 })).toBe(0);
+    expect(await s.prune({ olderThanMs: 0, batchSize: 1 })).toBe(2); // completed + cancelled
+    m = await s.metrics();
+    expect(m.statusCounts).toMatchObject({ queued: 1, completed: 0, cancelled: 0 });
+    expect(m.oldestQueuedAt).toBeInstanceOf(Date);
+  });
+
+  it("removeOnComplete deletes the row", async () => {
+    const job = defineJob("ephemeral", { removeOnComplete: true, handler: async () => {} });
+    const s = makeSkiplane({ jobs: [job] });
+    const completed: string[] = [];
+    s.on("jobCompleted", ({ job }) => completed.push(job.id));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(() => completed.length);
+    expect(await s.getJob(id)).toBeNull();
+  });
+});
+
+describe("resilience", () => {
+  it("keeps polling through DB errors without an error listener", async () => {
+    const s = makeSkiplane({ jobs: [noop] });
+    await s.runMigrations();
+    const store = (s as unknown as { store: { claim: (...a: unknown[]) => Promise<unknown> } }).store;
+    const original = store.claim.bind(store);
+    let calls = 0;
+    store.claim = (...a) => (calls++ === 0 ? Promise.reject(new Error("ECONNRESET")) : original(...a));
+    s.work();
+    const { id } = await s.enqueue(noop, undefined);
+    await waitFor(async () => (await s.getJob(id))?.status === "completed");
+  });
+
+  it("listener exceptions never change job state", async () => {
+    let runs = 0;
+    const job = defineJob("l", { handler: async () => void runs++ });
+    const s = makeSkiplane({ jobs: [job] });
+    const errors: unknown[] = [];
+    const throwing = () => {
+      throw new Error("listener bug");
+    };
+    s.on("jobCompleted", throwing).on("error", ({ error }) => errors.push(error));
+    s.once("jobStarted", throwing);
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(() => errors.length === 2);
+    await wait(50);
+    s.off("jobCompleted", throwing);
+    expect(runs).toBe(1);
+    expect((await s.getJob(id))?.status).toBe("completed");
+  });
+
+  it("retries persistence failures via the lease (at-least-once)", async () => {
+    let runs = 0;
+    const job = defineJob("p", { handler: async () => void runs++ });
+    const s = makeSkiplane({ jobs: [job], leaseMs: 100 });
+    await s.runMigrations();
+    const store = (s as unknown as { store: { complete: (...a: unknown[]) => Promise<boolean> } }).store;
+    const original = store.complete.bind(store);
+    let calls = 0;
+    store.complete = (...a) => (calls++ === 0 ? Promise.reject(new Error("db down")) : original(...a));
+    const { id } = await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(async () => (await s.getJob(id))?.status === "completed");
+    expect(runs).toBe(2);
+  });
+});
+
+describe("helpers", () => {
+  it("exponentialBackoff", () => {
+    const fixed = exponentialBackoff({ baseMs: 100, maxMs: 1_000, jitter: false });
+    expect([1, 2, 3, 4, 5].map(fixed)).toEqual([100, 200, 400, 800, 1000]);
+    const jittered = exponentialBackoff();
+    for (let i = 0; i < 50; i++) {
+      const d = jittered(3);
+      expect(d).toBeGreaterThanOrEqual(2000);
+      expect(d).toBeLessThanOrEqual(4000);
+    }
+  });
+
+  it("validates construction", () => {
+    expect(() => defineJob("", { handler: async () => {} })).toThrow(/non-empty/);
+    const env = { ...process.env };
+    delete process.env.POSTGRES_URL;
+    delete process.env.DATABASE_URL;
+    try {
+      expect(() => new Skiplane({ jobs: [noop] })).toThrow(/connection string/);
+    } finally {
+      process.env = env;
+    }
+    expect(() => makeSkiplane({ jobs: [noop], tableName: "bad-name" })).toThrow(/Invalid SQL identifier/);
+    expect(() => makeSkiplane({ jobs: [noop] }).work({ kinds: [] })).toThrow(/at least one/);
+  });
+
+  it("owns and ends a pool built from a connection string", async () => {
+    const s = new Skiplane({ jobs: [noop], connectionString: process.env.POSTGRES_URL, tableName: tableName() });
+    await s.runMigrations();
+    await s.close();
+    expect((s as unknown as { pool: { ended: boolean } }).pool.ended).toBe(true);
+  });
+});

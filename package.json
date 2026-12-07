@@ -1,9 +1,19 @@
 {
   "name": "skiplane",
-  "version": "1.0.2",
-  "description": "Lightweight PostgreSQL-backed job queue for Node.js using SKIP LOCKED.",
+  "version": "2.0.0",
+  "description": "Typed PostgreSQL job queue for Node.js: SKIP LOCKED, LISTEN/NOTIFY, leases, Standard Schema.",
   "type": "module",
-  "exports": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./effect": {
+      "types": "./dist/effect.d.ts",
+      "default": "./dist/effect.js"
+    },
+    "./package.json": "./package.json"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
@@ -13,7 +23,9 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "build": "tsc --project tsconfig.json",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc --project tsconfig.json",
+    "typecheck": "tsc --project tsconfig.test.json",
     "lint": "npx @biomejs/biome lint .",
     "fmt": "npx @biomejs/biome format .",
     "fmt:write": "npx @biomejs/biome format . --write",
@@ -24,10 +36,15 @@
     "example:basic": "tsx examples/basic/index.ts"
   },
   "keywords": [
+    "effect",
     "job",
-    "queue",
+    "listen notify",
+    "outbox",
     "postgres",
+    "queue",
     "skip locked",
+    "standard-schema",
+    "typescript",
     "worker"
   ],
   "author": "bmz1",
@@ -41,15 +58,24 @@
   },
   "homepage": "https://github.com/bmz1/skiplane#readme",
   "dependencies": {
-    "pg": "^8.16.3"
+    "@types/pg": "^8.23.1",
+    "pg": "^8.23.1"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.2.4",
-    "@types/node": "^20.19.17",
-    "@types/pg": "^8.15.5",
-    "@vitest/coverage-v8": "^3.2.4",
-    "tsx": "^4.16.2",
-    "typescript": "^5.9.2",
-    "vitest": "^3.2.4"
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^22.20.7",
+    "@vitest/coverage-v8": "^5.1.2",
+    "effect": "^4.2.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }
