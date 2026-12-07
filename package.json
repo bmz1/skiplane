@@ -3,7 +3,17 @@
   "version": "2.0.0",
   "description": "Typed PostgreSQL job queue for Node.js: SKIP LOCKED, LISTEN/NOTIFY, leases, Standard Schema.",
   "type": "module",
-  "exports": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./effect": {
+      "types": "./dist/effect.d.ts",
+      "default": "./dist/effect.js"
+    },
+    "./package.json": "./package.json"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "files": [
@@ -26,6 +36,7 @@
     "example:basic": "tsx examples/basic/index.ts"
   },
   "keywords": [
+    "effect",
     "job",
     "listen notify",
     "outbox",
@@ -47,12 +58,20 @@
   },
   "homepage": "https://github.com/bmz1/skiplane#readme",
   "dependencies": {
+    "@types/pg": "^8.23.1",
     "pg": "^8.23.1"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "effect": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
     "@types/node": "^22.20.7",
-    "@types/pg": "^8.23.1",
     "@vitest/coverage-v8": "^5.1.2",
     "effect": "^4.2.1",
     "tsx": "^4.23.15",

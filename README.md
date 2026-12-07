@@ -108,6 +108,49 @@ Payloads are validated at `enqueue` (a `PayloadValidationError` is thrown at
 the call site) and the *input* is stored as JSON, so the schema input must be
 JSON-serializable. Workers and `getJob` decode it with the same schema.
 
+## Effect integration (`skiplane/effect`)
+
+Install `effect@^4` alongside skiplane. It's an optional peer dependency, and
+only this subpath imports it, so the core package stays dependency-free.
+
+```ts
+import { Context, Effect, Layer, Schema } from "effect";
+import * as SkiplaneEffect from "skiplane/effect";
+
+const sendEmail = SkiplaneEffect.defineJob("email.send", {
+  schema: Schema.Struct({ to: Schema.String, sendAt: Schema.Date }), // any schema; stored via Schema.toCodecJson
+  handler: (job) =>
+    Mailer.use((m) => m.send(job.payload.to, job.payload.sendAt)).pipe(
+      Effect.catchTag("RateLimited", () => Effect.succeed(SkiplaneEffect.retry({ delayMs: 10_000 }))),
+    ),
+});
+
+const jobs = [sendEmail] as const;
+class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobs>>()("app/Jobs") {}
+
+const JobsLive = SkiplaneEffect.layer(Jobs, { jobs, pool });        // Layer<Jobs, never, Mailer>
+const WorkerLive = SkiplaneEffect.workerLayer(Jobs, { concurrency: 10 });
+
+const program = Effect.gen(function* () {
+  const jobs = yield* Jobs;
+  yield* jobs.enqueue(sendEmail, { to: "a@b.c", sendAt: new Date() }); // Effect<EnqueueResult, SkiplaneError | SchemaError>
+});
+```
+
+- **Payloads use the schema's decoded `Type`.** `enqueue` takes a `Date` and
+  encodes it to JSON; the handler gets a `Date` back.
+- **Handler requirements flow into the layer.** If a handler needs `Mailer`,
+  the layer requires `Mailer`.
+- **Cancellation is interruption.** `stop()`, `timeoutMs` and a lost lease all
+  interrupt the handler's fiber, so finalizers run.
+- **Failures and outcomes:** a typed failure counts as a thrown error and
+  retries with backoff. Handlers can also return `retry()` or `fail()`.
+- **Tracing:** each run is wrapped in a `skiplane.job <name>` span (kind
+  `consumer`) with the job id, kind and attempt as attributes.
+- **Idiomatic return types:** `getJob` returns an `Option`, and `work()` is
+  scoped, so the worker stops when the scope closes. `client` exposes the
+  promise API (for example `client.on(...)` for events).
+
 ## Options
 
 ### `new Skiplane(options)`

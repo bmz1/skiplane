@@ -7,7 +7,7 @@ import type {
   RetryResult,
 } from "./types.js";
 
-interface JobOptions {
+export interface JobOptions {
   /** Attempts before the job is marked `failed`. Default: `SkiplaneOptions.defaultMaxAttempts`. */
   maxAttempts?: number;
   /** Delay before retrying a thrown error. Default: `exponentialBackoff()`. */
