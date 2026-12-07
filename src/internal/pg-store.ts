@@ -44,6 +44,17 @@ export interface NewJob {
   delayMs: number;
 }
 
+interface Settle {
+  lease: Lease;
+  outcome: "completed" | "remove" | "failed" | "retry";
+  delayMs: number;
+  lastError: string | null;
+  countAttempt: boolean;
+  resolve: (settled: boolean) => void;
+  reject: (error: unknown) => void;
+}
+
+const SETTLE_BATCH_SIZE = 1_000;
 const ACTIVE = "status IN ('queued', 'processing')";
 const STALLED_ERROR =
   "StalledJobError: lease expired before the job finished (worker crashed, stalled or lost its connection)";
@@ -51,6 +62,9 @@ const STALLED_ERROR =
 export class PgQueueStore {
   public readonly table: string;
   public readonly channel: string;
+  private readonly settleQueue: Settle[] = [];
+  private flushScheduled = false;
+  private writeLock: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly pool: Pool,
@@ -211,38 +225,36 @@ export class PgQueueStore {
   }
 
   /** Extends every lease still held; returns the ids that are still ours. */
-  public async extendLeases(
+  public extendLeases(
     leases: readonly Lease[],
     leaseMs: number,
   ): Promise<Set<string>> {
-    const result = await this.pool.query<{ id: string }>(
-      `UPDATE ${this.table} j
-       SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
-       FROM unnest($1::uuid[], $2::uuid[]) AS l(id, token)
-       WHERE j.id = l.id AND j.locked_by = l.token AND j.status = 'processing'
-       RETURNING j.id`,
-      [leases.map((l) => l.id), leases.map((l) => l.token), leaseMs],
-    );
-    return new Set(result.rows.map((r) => r.id));
+    // Serialized with settle flushes: both lock several job rows, and two
+    // multi-row UPDATEs over overlapping rows in different orders can deadlock.
+    return this.exclusive(async () => {
+      const result = await this.pool.query<{ id: string }>(
+        `UPDATE ${this.table} j
+         SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
+         FROM unnest($1::uuid[], $2::uuid[]) AS l(id, token)
+         WHERE j.id = l.id AND j.locked_by = l.token AND j.status = 'processing'
+         RETURNING j.id`,
+        [leases.map((l) => l.id), leases.map((l) => l.token), leaseMs],
+      );
+      return new Set(result.rows.map((r) => r.id));
+    });
   }
 
-  public async complete(lease: Lease, remove: boolean): Promise<boolean> {
-    const result = remove
-      ? await this.pool.query(
-          `DELETE FROM ${this.table} WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
-          [lease.id, lease.token],
-        )
-      : await this.pool.query(
-          `UPDATE ${this.table}
-           SET status = 'completed', finished_at = NOW(), updated_at = NOW(),
-               last_error = NULL, locked_by = NULL, locked_until = NULL
-           WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
-          [lease.id, lease.token],
-        );
-    return result.rowCount === 1;
+  public complete(lease: Lease, remove: boolean): Promise<boolean> {
+    return this.settle({
+      lease,
+      outcome: remove ? "remove" : "completed",
+      delayMs: 0,
+      lastError: null,
+      countAttempt: true,
+    });
   }
 
-  public async reschedule(
+  public reschedule(
     lease: Lease,
     options: {
       delayMs: number;
@@ -250,38 +262,114 @@ export class PgQueueStore {
       countAttempt: boolean;
     },
   ): Promise<boolean> {
-    const result = await this.pool.query(
-      `WITH upd AS (
-         UPDATE ${this.table}
-         SET status = 'queued',
-             attempts = attempts - CASE WHEN $4 THEN 0 ELSE 1 END,
-             available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
-             updated_at = NOW(), last_error = $5, locked_by = NULL, locked_until = NULL
-         WHERE id = $1 AND locked_by = $2 AND status = 'processing'
-         RETURNING kind, available_at
+    return this.settle({
+      lease,
+      outcome: "retry",
+      delayMs: Math.max(0, Math.round(options.delayMs)),
+      lastError: options.lastError,
+      countAttempt: options.countAttempt,
+    });
+  }
+
+  public fail(lease: Lease, lastError: string): Promise<boolean> {
+    return this.settle({
+      lease,
+      outcome: "failed",
+      delayMs: 0,
+      lastError,
+      countAttempt: true,
+    });
+  }
+
+  /**
+   * Group commit for job outcomes. Every outcome recorded while the previous
+   * flush is in flight (or in the same tick) is written by one statement, so
+   * a busy worker pays one round trip and one commit per batch instead of
+   * per job. An idle worker's flush starts on the next tick: no added delay.
+   * Resolves with whether the lease was still ours (false: another worker
+   * re-claimed the job and this outcome was discarded).
+   */
+  private settle(item: Omit<Settle, "resolve" | "reject">): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      this.settleQueue.push({ ...item, resolve, reject });
+      if (!this.flushScheduled) {
+        this.flushScheduled = true;
+        setImmediate(() => void this.flushSettles());
+      }
+    });
+  }
+
+  private async flushSettles(): Promise<void> {
+    while (this.settleQueue.length > 0) {
+      const batch = this.settleQueue.splice(0, SETTLE_BATCH_SIZE);
+      try {
+        const settled = await this.exclusive(() => this.writeSettles(batch));
+        for (const item of batch) {
+          item.resolve(settled.has(item.lease.id));
+        }
+      } catch (error) {
+        for (const item of batch) {
+          item.reject(error);
+        }
+      }
+    }
+    this.flushScheduled = false;
+  }
+
+  private async writeSettles(batch: readonly Settle[]): Promise<Set<string>> {
+    const result = await this.pool.query<{ id: string }>(
+      `WITH input AS (
+         SELECT * FROM unnest(
+           $1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::text[], $6::boolean[]
+         ) AS i(id, token, outcome, delay_ms, last_error, count_attempt)
+       ), removed AS (
+         DELETE FROM ${this.table} j
+         USING input i
+         WHERE i.outcome = 'remove'
+           AND j.id = i.id AND j.locked_by = i.token AND j.status = 'processing'
+         RETURNING j.id
+       ), updated AS (
+         UPDATE ${this.table} j
+         SET status = CASE WHEN i.outcome = 'retry' THEN 'queued' ELSE i.outcome END,
+             attempts = j.attempts - CASE WHEN i.outcome = 'retry' AND NOT i.count_attempt THEN 1 ELSE 0 END,
+             available_at = CASE WHEN i.outcome = 'retry'
+                                 THEN NOW() + i.delay_ms * INTERVAL '1 millisecond'
+                                 ELSE j.available_at END,
+             finished_at = CASE WHEN i.outcome = 'retry' THEN j.finished_at ELSE NOW() END,
+             last_error = i.last_error,
+             updated_at = NOW(), locked_by = NULL, locked_until = NULL
+         FROM input i
+         WHERE i.outcome <> 'remove'
+           AND j.id = i.id AND j.locked_by = i.token AND j.status = 'processing'
+         RETURNING j.id, j.kind, j.status, j.available_at
+       ), notified AS MATERIALIZED (
+         SELECT COUNT(pg_notify($7, kind)) AS n
+         FROM (SELECT DISTINCT kind FROM updated
+               WHERE status = 'queued' AND available_at <= NOW()) k
        )
-       SELECT CASE WHEN available_at <= NOW() THEN pg_notify($6, kind) END AS notified FROM upd`,
+       SELECT id FROM removed
+       UNION ALL
+       SELECT updated.id FROM updated CROSS JOIN notified`,
       [
-        lease.id,
-        lease.token,
-        Math.round(options.delayMs),
-        options.countAttempt,
-        options.lastError,
+        batch.map((s) => s.lease.id),
+        batch.map((s) => s.lease.token),
+        batch.map((s) => s.outcome),
+        batch.map((s) => s.delayMs),
+        batch.map((s) => s.lastError),
+        batch.map((s) => s.countAttempt),
         this.channel,
       ],
     );
-    return result.rowCount === 1;
+    return new Set(result.rows.map((r) => r.id));
   }
 
-  public async fail(lease: Lease, lastError: string): Promise<boolean> {
-    const result = await this.pool.query(
-      `UPDATE ${this.table}
-       SET status = 'failed', finished_at = NOW(), updated_at = NOW(),
-           last_error = $3, locked_by = NULL, locked_until = NULL
-       WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
-      [lease.id, lease.token, lastError],
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeLock.then(fn);
+    this.writeLock = run.then(
+      () => {},
+      () => {},
     );
-    return result.rowCount === 1;
+    return run;
   }
 
   public async cancel(id: string): Promise<boolean> {
