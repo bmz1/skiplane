@@ -19,7 +19,13 @@ import { Wakeup } from "./wakeup.js";
 export interface WorkerEvents {
   jobStarted: { job: Job };
   jobCompleted: { job: Job; durationMs: number };
-  jobFailed: { job: Job; error: unknown; willRetry: boolean };
+  jobFailed: {
+    job: Job;
+    error: unknown;
+    willRetry: boolean;
+    /** False when the stored payload could not be decoded by the job's schema. */
+    payloadDecoded: boolean;
+  };
   jobRetried: { job: Job; delayMs: number; reason: string | null };
   jobStalled: { job: Job; willRetry: boolean };
   error: { error: unknown };
@@ -233,6 +239,7 @@ export class Worker implements AsyncDisposable {
         this.config.events.emit("jobStalled", { job: raw, willRetry });
         if (!willRetry) {
           let job = raw;
+          let payloadDecoded = true;
           const schema = this.config.definitions.get(row.kind)?.schema;
           if (schema) {
             try {
@@ -242,12 +249,14 @@ export class Worker implements AsyncDisposable {
               };
             } catch {
               // Keep raw payload if the stored data cannot be decoded.
+              payloadDecoded = false;
             }
           }
           this.config.events.emit("jobFailed", {
             job,
             error: new StalledJobError(row.last_error ?? "Job stalled"),
             willRetry: false,
+            payloadDecoded,
           });
         }
       }
@@ -347,7 +356,7 @@ export class Worker implements AsyncDisposable {
         : raw;
     } catch (error) {
       // A payload that does not match the schema will never succeed.
-      await this.persistFailure(lease, raw, error);
+      await this.persistFailure(lease, raw, error, false);
       return;
     }
 
@@ -467,6 +476,7 @@ export class Worker implements AsyncDisposable {
       job: { ...job, status: "queued", lastError },
       error,
       willRetry: true,
+      payloadDecoded: true,
     });
   }
 
@@ -499,6 +509,7 @@ export class Worker implements AsyncDisposable {
     lease: Lease,
     job: Job,
     error: unknown,
+    payloadDecoded = true,
   ): Promise<void> {
     const lastError = serializeError(error);
     if (!(await this.config.store.fail(lease, lastError))) {
@@ -508,6 +519,7 @@ export class Worker implements AsyncDisposable {
       job: { ...job, status: "failed", finishedAt: new Date(), lastError },
       error,
       willRetry: false,
+      payloadDecoded,
     });
   }
 

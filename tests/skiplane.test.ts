@@ -35,6 +35,26 @@ const Email: StandardSchemaV1<{ to: string }, { to: string }> = {
 const noop = defineJob("noop", { handler: async () => {} });
 
 describe("types", () => {
+  it("types jobFailed's payload as decoded only when payloadDecoded is true", () => {
+    const email = defineJob("email", {
+      schema: Email,
+      handler: async () => {},
+    });
+    const s = makeSkiplane({ jobs: [email] });
+    s.on("jobFailed", (event) => {
+      if (event.payloadDecoded) {
+        expectTypeOf(event.job.payload).toEqualTypeOf<{ to: string }>();
+      } else {
+        expectTypeOf(event.job.payload).toEqualTypeOf<unknown>();
+        expectTypeOf(event.job.kind).toEqualTypeOf<"email">();
+      }
+    });
+    s.on("jobStalled", ({ job }) => {
+      expectTypeOf(job.payload).toEqualTypeOf<unknown>();
+      expectTypeOf(job.kind).toEqualTypeOf<"email">();
+    });
+  });
+
   it("infers payloads from schemas and handler annotations", () => {
     const email = defineJob("email", {
       schema: Email,
@@ -793,6 +813,13 @@ describe("schema", () => {
       `UPDATE "${table}" SET payload = '{"to":1}' WHERE id = $1`,
       [id],
     );
+    const failed: { payloadDecoded: boolean; payload: unknown }[] = [];
+    s.on("jobFailed", (event) => {
+      failed.push({
+        payloadDecoded: event.payloadDecoded,
+        payload: event.job.payload,
+      });
+    });
     s.work();
     const r = await waitFor(async () => {
       const x = await row(table, id);
@@ -800,6 +827,8 @@ describe("schema", () => {
     });
     expect(ran).toBe(false);
     expect(r.attempts).toBe(1);
+    await waitFor(() => failed.length === 1);
+    expect(failed).toEqual([{ payloadDecoded: false, payload: { to: 1 } }]);
   });
 
   it("decodes Effect Schema v4 payloads for handlers and getJob", async () => {
@@ -1002,6 +1031,29 @@ describe("helpers", () => {
     await s.close();
     await s.close();
     expect(pool.ended).toBe(true);
+  });
+
+  it("rejects every operation after close(), and never starts a worker", async () => {
+    let ran = 0;
+    const job = defineJob("after_close", {
+      handler: async () => {
+        ran += 1;
+      },
+    });
+    const s = makeSkiplane({ jobs: [job] });
+    await s.runMigrations();
+    await s.close();
+    expect(() => s.work()).toThrow("Cannot call work() after close().");
+    await expect(s.enqueue(job, undefined)).rejects.toThrow(/after close/);
+    await expect(s.enqueueMany(job, [])).rejects.toThrow(/after close/);
+    await expect(s.getJob(crypto.randomUUID())).rejects.toThrow(/after close/);
+    await expect(s.cancel(crypto.randomUUID())).rejects.toThrow(/after close/);
+    await expect(s.retry(crypto.randomUUID())).rejects.toThrow(/after close/);
+    await expect(s.prune({ olderThanMs: 0 })).rejects.toThrow(/after close/);
+    await expect(s.metrics()).rejects.toThrow(/after close/);
+    await expect(s.runMigrations()).rejects.toThrow(/after close/);
+    await s.close();
+    expect(ran).toBe(0);
   });
 
   it("rejects non-finite numeric options", () => {
@@ -1214,9 +1266,9 @@ describe("regression edge cases", () => {
     const s = makeSkiplane({ jobs: [reminder], leaseMs: 100 });
     await s.runMigrations();
     const failedPayloads: Date[] = [];
-    s.on("jobFailed", ({ job }) => {
-      if (job.kind === "stalled_reminder") {
-        failedPayloads.push(job.payload.at);
+    s.on("jobFailed", (event) => {
+      if (event.payloadDecoded && event.job.kind === "stalled_reminder") {
+        failedPayloads.push(event.job.payload.at);
       }
     });
     const { id } = await s.enqueue(reminder, {

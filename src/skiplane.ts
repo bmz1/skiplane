@@ -101,14 +101,22 @@ export type { Worker };
 type Defs<J extends readonly AnyJobDefinition[]> = J[number];
 type Names<J extends readonly AnyJobDefinition[]> = Defs<J>["name"];
 
+type WithJob<E, TJob> = { [P in keyof E]: P extends "job" ? TJob : E[P] };
+
+/** A job whose stored payload failed its schema: the raw JSON, untyped. */
+type UndecodedJob<TJob extends Job> = Job<unknown, TJob["kind"]>;
+
 export type SkiplaneEvents<TJob extends Job> = {
   [K in keyof WorkerEvents]: K extends "jobStalled"
-    ? WorkerEvents[K]
-    : {
-        [P in keyof WorkerEvents[K]]: P extends "job"
-          ? TJob
-          : WorkerEvents[K][P];
-      };
+    ? // The reaper emits the stored row as is, before any decoding.
+      WithJob<WorkerEvents[K], UndecodedJob<TJob>>
+    : K extends "jobFailed"
+      ? // Narrow on `payloadDecoded` before reading `job.payload`.
+          | (WithJob<WorkerEvents[K], TJob> & { payloadDecoded: true })
+          | (WithJob<WorkerEvents[K], UndecodedJob<TJob>> & {
+              payloadDecoded: false;
+            })
+      : WithJob<WorkerEvents[K], TJob>;
 };
 
 /**
@@ -132,6 +140,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   private readonly events = new SafeEmitter<WorkerEvents>();
   private readonly workers = new Set<Worker>();
   private closePromise?: Promise<void>;
+  private closed = false;
   private readonly settings: {
     autoMigrate: boolean;
     defaultMaxAttempts: number;
@@ -225,7 +234,8 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     return this;
   }
 
-  public runMigrations(): Promise<void> {
+  public async runMigrations(): Promise<void> {
+    this.assertOpen("runMigrations");
     return this.migrations.run();
   }
 
@@ -244,6 +254,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     payload: unknown,
     options: EnqueueOptions = {},
   ): Promise<EnqueueResult> {
+    this.assertOpen("enqueue");
     const definition = this.resolve(job);
     const row = await this.prepare(definition, payload, options);
     await this.ensureMigrations();
@@ -288,6 +299,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     payloads: readonly unknown[],
     options: Omit<EnqueueOptions, "dedupeKey"> = {},
   ): Promise<string[]> {
+    this.assertOpen("enqueueMany");
     if (payloads.length === 0) {
       return [];
     }
@@ -302,6 +314,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   /** Starts a worker. Call several times for different kinds/concurrency. */
   public work(options: WorkOptions<Names<J>> = {}): Worker {
+    this.assertOpen("work");
     const kinds: readonly string[] = options.kinds ?? [
       ...this.definitions.keys(),
     ];
@@ -344,6 +357,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   /** The job with its payload decoded by the kind's schema. */
   public async getJob(id: string): Promise<JobOf<Defs<J>> | null> {
+    this.assertOpen("getJob");
     await this.ensureMigrations();
     const row = await this.store.getJob(id);
     if (!row) {
@@ -359,6 +373,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   /** Cancels a queued job. Returns false if it is not (or no longer) queued. */
   public async cancel(id: string): Promise<boolean> {
+    this.assertOpen("cancel");
     await this.ensureMigrations();
     return this.store.cancel(id);
   }
@@ -368,6 +383,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     id: string,
     options: { runAt?: Date; delayMs?: number } = {},
   ): Promise<boolean> {
+    this.assertOpen("retry");
     if (options.runAt && options.delayMs !== undefined) {
       throw new Error("Pass either runAt or delayMs, not both.");
     }
@@ -386,6 +402,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     kind?: Names<J>;
     batchSize?: number;
   }): Promise<number> {
+    this.assertOpen("prune");
     const olderThanMs = clampInt("olderThanMs", options.olderThanMs, 0, 0);
     const batchSize = clampInt(
       "batchSize",
@@ -404,12 +421,14 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   }
 
   public async metrics(kind?: Names<J>): Promise<QueueMetrics> {
+    this.assertOpen("metrics");
     await this.ensureMigrations();
     return this.store.metrics(kind ?? null);
   }
 
   /** Stops all workers, closes the LISTEN connection and an owned pool. */
   public close(): Promise<void> {
+    this.closed = true;
     this.closePromise ??= (async () => {
       await Promise.all([...this.workers].map((worker) => worker.stop()));
       await this.notifier?.close();
@@ -422,6 +441,12 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   public [Symbol.asyncDispose](): Promise<void> {
     return this.close();
+  }
+
+  private assertOpen(operation: string): void {
+    if (this.closed) {
+      throw new Error(`Cannot call ${operation}() after close().`);
+    }
   }
 
   private resolve(job: AnyJobDefinition | string): AnyJobDefinition {

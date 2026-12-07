@@ -487,7 +487,7 @@ processes with an advisory lock. Several replicas can boot at the same time.
 | `metrics(kind?)` | `QueueMetrics` | Counts by status, `stalled`, `oldestQueuedAt`. One query. |
 | `on / once / off(event, listener)` | `this` | See events below. |
 | `runMigrations()` | `void` | Idempotent. |
-| `close()` | `void` | Stops workers, the `LISTEN` connection and an owned pool. Also `await using`. |
+| `close()` | `void` | Stops workers, the `LISTEN` connection and an owned pool. Also `await using`. Every other method rejects afterwards. |
 
 `Worker`: `stop({ timeoutMs? }?)`, `activeJobs`, `[Symbol.asyncDispose]`.
 Helpers: `retry()`, `fail()`, `exponentialBackoff({ baseMs, maxMs, jitter })`.
@@ -498,9 +498,9 @@ Helpers: `retry()`, `fail()`, `exponentialBackoff({ baseMs, maxMs, jitter })`.
 | --- | --- | --- |
 | `jobStarted` | `{ job }` | The handler is about to run. |
 | `jobCompleted` | `{ job, durationMs }` | The handler resolved and the result was stored. |
-| `jobFailed` | `{ job, error, willRetry }` | A throw, a timeout, `fail()`, an invalid payload or a stall with no attempts left. |
+| `jobFailed` | `{ job, error, willRetry, payloadDecoded }` | A throw, a timeout, `fail()`, an invalid payload or a stall with no attempts left. When `payloadDecoded` is `false` (the stored payload failed the schema), `job.payload` is the raw JSON and typed `unknown`. |
 | `jobRetried` | `{ job, delayMs, reason }` | A `retry()` result, or a job handed back on shutdown. |
-| `jobStalled` | `{ job, willRetry }` | The reaper recovered a job whose lease expired. |
+| `jobStalled` | `{ job, willRetry }` | The reaper recovered a job whose lease expired. `job` is the stored row, so `job.payload` is undecoded (`unknown`). |
 | `error` | `{ error }` | A database error, a lost lease, or a listener that threw. |
 
 Listeners can't break workers: an exception in a listener is routed to

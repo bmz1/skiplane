@@ -67,6 +67,22 @@ describe("skiplane/effect", () => {
       >
     >();
 
+    const checkClientEnqueue = Effect.gen(function* () {
+      const jobs = yield* Jobs;
+      // The promise client stores payloads as given: it takes encoded JSON.
+      yield* Effect.promise(() =>
+        jobs.client.enqueue("email.send", {
+          to: "a@b.c",
+          sendAt: "2026-01-01T00:00:00.000Z",
+        }),
+      );
+      yield* Effect.promise(() =>
+        // @ts-expect-error a Date is not JSON; use the service's enqueue
+        jobs.client.enqueue("email.send", { to: "a@b.c", sendAt: new Date() }),
+      );
+    });
+    void checkClientEnqueue;
+
     const checkClientEvents = Effect.gen(function* () {
       const jobs = yield* Jobs;
       jobs.client.on("jobCompleted", ({ job }) => {
