@@ -72,13 +72,18 @@ export class MigrationController {
 
   private async applyAll(): Promise<void> {
     const client = await this.pool.connect();
-    // Session-level advisory lock: serializes migrators across processes,
-    // including the CREATE TABLE IF NOT EXISTS below, which is not safe to
-    // run concurrently (it can fail on the pg_type unique index).
-    await client.query("SELECT pg_advisory_lock(hashtext($1))", [
-      this.migrationsTable,
-    ]);
+    let locked = false;
+    let releaseError: Error | undefined;
     try {
+      // Session-level advisory lock: serializes migrators across processes,
+      // including the CREATE TABLE IF NOT EXISTS below, which is not safe to
+      // run concurrently (it can fail on the pg_type unique index).
+      await client.query(
+        "SELECT pg_advisory_lock(hashtext('skiplane'), hashtext($1))",
+        [this.migrationsTable],
+      );
+      locked = true;
+
       await client.query(
         `CREATE TABLE IF NOT EXISTS ${this.migrationsTable} (
           id INTEGER PRIMARY KEY,
@@ -107,19 +112,40 @@ export class MigrationController {
           );
           await client.query("COMMIT");
         } catch (error) {
-          await client.query("ROLLBACK");
+          try {
+            await client.query("ROLLBACK");
+          } catch (rollbackError) {
+            releaseError =
+              rollbackError instanceof Error
+                ? rollbackError
+                : new Error(String(rollbackError));
+          }
           throw error;
         }
       }
+    } catch (error) {
+      if (!locked) {
+        releaseError =
+          error instanceof Error ? error : new Error(String(error));
+      }
+      throw error;
     } finally {
-      await client
-        .query("SELECT pg_advisory_unlock(hashtext($1))", [
-          this.migrationsTable,
-        ])
-        .then(
-          () => client.release(),
-          (error: Error) => client.release(error),
-        );
+      if (locked && !releaseError) {
+        await client
+          .query(
+            "SELECT pg_advisory_unlock(hashtext('skiplane'), hashtext($1))",
+            [this.migrationsTable],
+          )
+          .then(
+            () => client.release(),
+            (error: unknown) =>
+              client.release(
+                error instanceof Error ? error : new Error(String(error)),
+              ),
+          );
+      } else {
+        client.release(releaseError);
+      }
     }
   }
 }

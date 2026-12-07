@@ -7,11 +7,14 @@ import { tableName, wait, waitFor } from "./helpers.js";
 import { testPool } from "./setup.js";
 
 // A user-land service the handler depends on.
-class Mailer extends Context.Service<Mailer, { readonly send: (to: string, at: Date) => Effect.Effect<void> }>()(
-  "test/Mailer",
-) {}
+class Mailer extends Context.Service<
+  Mailer,
+  { readonly send: (to: string, at: Date) => Effect.Effect<void> }
+>()("test/Mailer") {}
 
-class RateLimited extends Data.TaggedError("RateLimited")<{ retryInMs: number }> {}
+class RateLimited extends Data.TaggedError("RateLimited")<{
+  retryInMs: number;
+}> {}
 
 const Email = Schema.Struct({ to: Schema.String, sendAt: Schema.Date });
 
@@ -19,18 +22,31 @@ function layerFor<const J extends readonly SkiplaneEffect.AnyEffectJob[], I>(
   tag: Context.Key<I, SkiplaneEffect.SkiplaneService<J>>,
   jobs: J,
 ) {
-  return SkiplaneEffect.layer(tag, { jobs, pool: testPool, tableName: tableName(), pollIntervalMs: 20, backoff: () => 10 });
+  return SkiplaneEffect.layer(tag, {
+    jobs,
+    pool: testPool,
+    tableName: tableName(),
+    pollIntervalMs: 20,
+    backoff: () => 10,
+  });
 }
 
 describe("skiplane/effect", () => {
   it("types: enqueue takes the decoded type, layer requires the handlers' services", () => {
     const sendEmail = SkiplaneEffect.defineJob("email.send", {
       schema: Email,
-      handler: (job) => Mailer.use((m) => m.send(job.payload.to, job.payload.sendAt)),
+      handler: (job) =>
+        Mailer.use((m) => m.send(job.payload.to, job.payload.sendAt)),
     });
-    expectTypeOf<SkiplaneEffect.PayloadOf<typeof sendEmail>>().toEqualTypeOf<{ readonly to: string; readonly sendAt: Date }>();
+    expectTypeOf<SkiplaneEffect.PayloadOf<typeof sendEmail>>().toEqualTypeOf<{
+      readonly to: string;
+      readonly sendAt: Date;
+    }>();
     const jobList = [sendEmail] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
     expectTypeOf(live).toEqualTypeOf<Layer.Layer<Jobs, never, Mailer>>();
 
@@ -44,8 +60,24 @@ describe("skiplane/effect", () => {
       yield* jobs.enqueue("nope", {});
     });
     expectTypeOf(program).toEqualTypeOf<
-      Effect.Effect<void, SkiplaneEffect.SkiplaneError | Schema.SchemaError, Jobs>
+      Effect.Effect<
+        void,
+        SkiplaneEffect.SkiplaneError | Schema.SchemaError,
+        Jobs
+      >
     >();
+
+    const checkClientEvents = Effect.gen(function* () {
+      const jobs = yield* Jobs;
+      jobs.client.on("jobCompleted", ({ job }) => {
+        expectTypeOf(job.kind).toEqualTypeOf<"email.send">();
+        expectTypeOf(job.payload).toEqualTypeOf<{
+          readonly to: string;
+          readonly sendAt: Date;
+        }>();
+      });
+    });
+    void checkClientEvents;
   });
 
   it("runs Effect handlers with captured services, encoding Date through JSON", async () => {
@@ -57,30 +89,46 @@ describe("skiplane/effect", () => {
           const mailer = yield* Mailer;
           yield* mailer.send(job.payload.to, job.payload.sendAt);
           const span = yield* Effect.currentSpan.pipe(Effect.orDie);
-          sent[sent.length - 1]!.span = span.name;
+          const last = sent.at(-1);
+          if (last) {
+            last.span = span.name;
+          }
         }),
     });
     const MailerLive = Layer.succeed(Mailer, {
       send: (to, at) => Effect.sync(() => void sent.push({ to, at, span: "" })),
     });
     const jobList = [sendEmail] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
 
     const at = new Date("2026-12-24T18:00:00.000Z");
     const stored = await Effect.gen(function* () {
       const jobs = yield* Jobs;
       yield* jobs.work({ concurrency: 2 });
-      const { id } = yield* jobs.enqueue(sendEmail, { to: "a@b.c", sendAt: at });
-      yield* Effect.promise(() => waitFor(() => sent.length && sent[0]!.span));
+      const { id } = yield* jobs.enqueue(sendEmail, {
+        to: "a@b.c",
+        sendAt: at,
+      });
+      yield* Effect.promise(() => waitFor(() => sent[0]?.span));
       const raw = yield* Effect.promise(() => jobs.client.getJob(id));
       const decoded = yield* jobs.getJob(id);
       return { raw, decoded };
-    }).pipe(Effect.scoped, Effect.provide(live.pipe(Layer.provide(MailerLive))), Effect.runPromise);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(live.pipe(Layer.provide(MailerLive))),
+      Effect.runPromise,
+    );
 
-    expect(sent[0]).toMatchObject({ to: "a@b.c", span: "skiplane.job email.send" });
-    expect(sent[0]!.at).toBeInstanceOf(Date);
-    expect(sent[0]!.at.toISOString()).toBe(at.toISOString());
+    expect(sent[0]).toMatchObject({
+      to: "a@b.c",
+      span: "skiplane.job email.send",
+    });
+    expect(sent[0]?.at).toBeInstanceOf(Date);
+    expect(sent[0]?.at.toISOString()).toBe(at.toISOString());
     const decoded = Option.getOrThrow(stored.decoded);
     expect(decoded.status).toBe("completed");
     expect(decoded.payload.sendAt).toBeInstanceOf(Date);
@@ -94,13 +142,18 @@ describe("skiplane/effect", () => {
       handler: (job) =>
         Effect.gen(function* () {
           calls++;
-          if (job.payload === 1 && calls === 1) return yield* new RateLimited({ retryInMs: 5 });
+          if (job.payload === 1 && calls === 1)
+            return yield* new RateLimited({ retryInMs: 5 });
           if (job.payload === 2) return SkiplaneEffect.fail("nope");
-          if (job.payload === 3 && job.attempts === 1 && calls < 10) return SkiplaneEffect.retry({ delayMs: 5 });
+          if (job.payload === 3 && job.attempts === 1 && calls < 10)
+            return SkiplaneEffect.retry({ delayMs: 5 });
         }).pipe(Effect.catchTag("RateLimited", (e) => Effect.fail(e))),
     });
     const jobList = [flaky] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
 
     const result = await Effect.gen(function* () {
@@ -109,12 +162,29 @@ describe("skiplane/effect", () => {
       jobs.client.on("jobFailed", ({ error }) => errors.push(error));
       yield* jobs.work();
       const [a, b, c] = yield* jobs.enqueueMany(flaky, [1, 2, 3]);
+      if (!a || !b || !c) {
+        throw new Error("Expected 3 enqueued ids");
+      }
       const status = (id: string) =>
-        jobs.getJob(id).pipe(Effect.map(Option.match({ onNone: () => "missing", onSome: (j) => `${j.status}/${j.attempts}` })));
+        jobs.getJob(id).pipe(
+          Effect.map(
+            Option.match({
+              onNone: () => "missing",
+              onSome: (j) => `${j.status}/${j.attempts}`,
+            }),
+          ),
+        );
       yield* Effect.promise(() =>
         waitFor(async () => {
-          const s = await Effect.runPromise(Effect.all([status(a!), status(b!), status(c!)]));
-          return s[0] === "completed/2" && s[1] === "failed/1" && s[2] === "completed/1" && s;
+          const s = await Effect.runPromise(
+            Effect.all([status(a), status(b), status(c)]),
+          );
+          return (
+            s[0] === "completed/2" &&
+            s[1] === "failed/1" &&
+            s[2] === "completed/1" &&
+            s
+          );
         }),
       );
       return errors;
@@ -129,14 +199,27 @@ describe("skiplane/effect", () => {
       schema: Schema.String,
       maxAttempts: 1,
       timeoutMs: 50,
-      handler: (job) => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void finalized.push(job.payload)))),
+      handler: (job) =>
+        Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => void finalized.push(job.payload)),
+          ),
+        ),
     });
     const forever = SkiplaneEffect.defineJob("forever", {
       schema: Schema.String,
-      handler: (job) => Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void finalized.push(job.payload)))),
+      handler: (job) =>
+        Effect.never.pipe(
+          Effect.onInterrupt(() =>
+            Effect.sync(() => void finalized.push(job.payload)),
+          ),
+        ),
     });
     const jobList = [slow, forever] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
 
     const errors: unknown[] = [];
@@ -148,7 +231,11 @@ describe("skiplane/effect", () => {
       yield* Effect.scoped(
         Effect.gen(function* () {
           const worker = yield* jobs.work({ concurrency: 2 });
-          yield* Effect.promise(() => waitFor(() => finalized.includes("timeout") && worker.activeJobs === 1));
+          yield* Effect.promise(() =>
+            waitFor(
+              () => finalized.includes("timeout") && worker.activeJobs === 1,
+            ),
+          );
         }),
       ); // worker scope closes here → "forever" is interrupted
       const t = Option.getOrThrow(yield* jobs.getJob(timedOut.id));
@@ -163,8 +250,16 @@ describe("skiplane/effect", () => {
   });
 
   it("closes the client with the layer's scope", async () => {
-    const jobList = [SkiplaneEffect.defineJob("noop", { schema: Schema.Void, handler: () => Effect.void })] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    const jobList = [
+      SkiplaneEffect.defineJob("noop", {
+        schema: Schema.Void,
+        handler: () => Effect.void,
+      }),
+    ] as const;
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
     const worker = await Effect.gen(function* () {
       const jobs = yield* Jobs;
@@ -178,11 +273,19 @@ describe("skiplane/effect", () => {
 
   it("workerLayer runs a worker for the layer's lifetime", async () => {
     const done: number[] = [];
-    const job = SkiplaneEffect.defineJob("w", { schema: Schema.Number, handler: (j) => Effect.sync(() => void done.push(j.payload)) });
+    const job = SkiplaneEffect.defineJob("w", {
+      schema: Schema.Number,
+      handler: (j) => Effect.sync(() => void done.push(j.payload)),
+    });
     const jobList = [job] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
-    const app = SkiplaneEffect.workerLayer(Jobs, { concurrency: 2 }).pipe(Layer.provideMerge(live));
+    const app = SkiplaneEffect.workerLayer(Jobs, { concurrency: 2 }).pipe(
+      Layer.provideMerge(live),
+    );
     await Effect.gen(function* () {
       const jobs = yield* Jobs;
       yield* jobs.enqueueMany("w", [1, 2, 3]);
@@ -192,9 +295,16 @@ describe("skiplane/effect", () => {
   });
 
   it("admin operations", async () => {
-    const job = SkiplaneEffect.defineJob("adm", { schema: Schema.Number, maxAttempts: 1, handler: () => Effect.fail("x") });
+    const job = SkiplaneEffect.defineJob("adm", {
+      schema: Schema.Number,
+      maxAttempts: 1,
+      handler: () => Effect.fail("x"),
+    });
     const jobList = [job] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
     const out = await Effect.gen(function* () {
       const jobs = yield* Jobs;
@@ -206,14 +316,19 @@ describe("skiplane/effect", () => {
         Effect.gen(function* () {
           yield* jobs.work();
           yield* Effect.promise(() =>
-            waitFor(async () => (await jobs.client.getJob(now.id))?.status === "failed"),
+            waitFor(
+              async () =>
+                (await jobs.client.getJob(now.id))?.status === "failed",
+            ),
           );
         }),
       );
       const retried = yield* jobs.retry(now.id, { delayMs: 60_000 });
       const pruned = yield* jobs.prune({ olderThanMs: 0 });
       const metrics = yield* jobs.metrics("adm");
-      const missing = yield* jobs.getJob("00000000-0000-0000-0000-000000000000");
+      const missing = yield* jobs.getJob(
+        "00000000-0000-0000-0000-000000000000",
+      );
       return { cancelled, retried, pruned, metrics, missing };
     }).pipe(Effect.scoped, Effect.provide(live), Effect.runPromise);
     expect(out).toMatchObject({ cancelled: true, retried: true, pruned: 1 });
@@ -222,19 +337,41 @@ describe("skiplane/effect", () => {
   });
 
   it("surfaces errors as typed failures", async () => {
-    const job = SkiplaneEffect.defineJob("x", { schema: Schema.Struct({ n: Schema.Number }), handler: () => Effect.void });
-    const other = SkiplaneEffect.defineJob("other", { schema: Schema.Number, handler: () => Effect.void });
+    const job = SkiplaneEffect.defineJob("x", {
+      schema: Schema.Struct({ n: Schema.Number }),
+      handler: () => Effect.void,
+    });
+    const other = SkiplaneEffect.defineJob("other", {
+      schema: Schema.Number,
+      handler: () => Effect.void,
+    });
     const jobList = [job] as const;
-    class Jobs extends Context.Service<Jobs, SkiplaneEffect.SkiplaneService<typeof jobList>>()("test/Jobs") {}
+    class Jobs extends Context.Service<
+      Jobs,
+      SkiplaneEffect.SkiplaneService<typeof jobList>
+    >()("test/Jobs") {}
     const live = layerFor(Jobs, jobList);
-    const [unregistered, invalid] = await Effect.gen(function* () {
-      const jobs = yield* Jobs;
-      const a = yield* Effect.flip(jobs.enqueue(other as unknown as typeof job, { n: 1 }));
-      const b = yield* Effect.flip(jobs.enqueue(job, { n: "1" } as unknown as { n: number }));
-      return [a, b] as const;
-    }).pipe(Effect.scoped, Effect.provide(live), Effect.runPromise);
+    const [unregistered, unregisteredMany, invalid] = await Effect.gen(
+      function* () {
+        const jobs = yield* Jobs;
+        const a = yield* Effect.flip(
+          jobs.enqueue(other as unknown as typeof job, { n: 1 }),
+        );
+        const b = yield* Effect.flip(
+          jobs.enqueueMany(other as unknown as typeof job, [{ n: 1 }]),
+        );
+        const c = yield* Effect.flip(
+          jobs.enqueue(job, { n: "1" } as unknown as { n: number }),
+        );
+        return [a, b, c] as const;
+      },
+    ).pipe(Effect.scoped, Effect.provide(live), Effect.runPromise);
     expect(unregistered._tag).toBe("SkiplaneError");
     expect(unregistered.message).toMatch(/not registered/);
+    expect(unregisteredMany._tag).toBe("SkiplaneError");
+    if (unregisteredMany._tag === "SkiplaneError") {
+      expect(unregisteredMany.operation).toBe("enqueueMany");
+    }
     expect(invalid._tag).toBe("SchemaError");
   });
 });

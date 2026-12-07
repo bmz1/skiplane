@@ -156,7 +156,7 @@ A handler tells Skiplane what happened through how it finishes:
 | returns `fail(reason)`              | `failed`, remaining attempts skipped | – |
 | throws                              | `queued` after `backoff(attempt)`; `failed` once `maxAttempts` is reached | yes |
 | throws after `worker.stop()` aborted it | `queued`, available immediately  | no |
-| exceeds `timeoutMs`                 | handled like a throw of `JobTimeoutError` | yes |
+| exceeds `timeoutMs` (cooperative via `signal`) | handled like a throw of `JobTimeoutError` once the handler rejects | yes |
 | receives a payload that fails its schema | `failed` (it can never succeed) | – |
 
 `retry()` is for **back-pressure**: rate limits, a dependency that isn't
@@ -489,7 +489,7 @@ processes with an advisory lock. Several replicas can boot at the same time.
 | `runMigrations()` | `void` | Idempotent. |
 | `close()` | `void` | Stops workers, the `LISTEN` connection and an owned pool. Also `await using`. |
 
-`Worker`: `stop()`, `activeJobs`, `[Symbol.asyncDispose]`.
+`Worker`: `stop({ timeoutMs? }?)`, `activeJobs`, `[Symbol.asyncDispose]`.
 Helpers: `retry()`, `fail()`, `exponentialBackoff({ baseMs, maxMs, jitter })`.
 
 ### Events

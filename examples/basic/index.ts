@@ -39,18 +39,29 @@ await using skiplane = new Skiplane({
 
 skiplane
   .on("jobCompleted", ({ job, durationMs }) =>
-    console.log(`[event] ${job.kind} ${job.id} done in ${durationMs.toFixed(0)}ms`),
+    console.log(
+      `[event] ${job.kind} ${job.id} done in ${durationMs.toFixed(0)}ms`,
+    ),
   )
-  .on("jobRetried", ({ job, reason }) => console.log(`[event] ${job.kind} retried: ${reason}`))
+  .on("jobRetried", ({ job, reason }) =>
+    console.log(`[event] ${job.kind} retried: ${reason}`),
+  )
   .on("jobFailed", ({ job, willRetry, error }) =>
-    console.warn(`[event] ${job.kind} failed${willRetry ? " (retrying)" : ""}:`, String(error)),
+    console.warn(
+      `[event] ${job.kind} failed${willRetry ? " (retrying)" : ""}:`,
+      String(error),
+    ),
   )
   .on("error", ({ error }) => console.error("[event] worker error", error));
 
 await skiplane.runMigrations();
 
 // Typed by kind: `skiplane.enqueue("greet", { nme: "x" })` does not compile.
-await skiplane.enqueueMany(greet, [{ name: "Ada" }, { name: "Grace" }, { name: "" }]);
+await skiplane.enqueueMany(greet, [
+  { name: "Ada" },
+  { name: "Grace" },
+  { name: "" },
+]);
 await skiplane.enqueue("cleanup", { olderThanDays: 7 }, { dedupeKey: "daily" });
 await skiplane.enqueue("cleanup", { olderThanDays: 7 }, { dedupeKey: "daily" }); // no-op
 
@@ -67,4 +78,7 @@ const drained = async () => {
 } // worker stopped here
 
 console.log("[main] metrics", (await skiplane.metrics()).statusCounts);
-console.log("[main] pruned", await skiplane.prune({ olderThanMs: 0, statuses: ["completed", "failed"] }));
+console.log(
+  "[main] pruned",
+  await skiplane.prune({ olderThanMs: 0, statuses: ["completed", "failed"] }),
+);

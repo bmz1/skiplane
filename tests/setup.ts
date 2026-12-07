@@ -2,7 +2,6 @@ import { Pool } from "pg";
 import { beforeAll, afterAll } from "vitest";
 
 declare global {
-  // eslint-disable-next-line no-var
   var __TEST_POOL__: Pool | undefined;
 }
 

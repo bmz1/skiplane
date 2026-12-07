@@ -11,9 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     
 
+    strategy:
+      matrix:
+        postgres: ["13", "16"]
+
     services:
       postgres:
-        image: postgres:16
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: test
@@ -50,17 +54,13 @@ jobs:
       - name: Typecheck tests and examples
         run: npm run typecheck
 
-      - name: Run tests
-        run: npm run test
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:5432/test
-
       - name: Run tests with coverage
         run: npm run test:coverage
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/test
 
       - name: Upload coverage reports
-        uses: codecov/codecov-action@v3
+        if: matrix.postgres == '16'
+        uses: codecov/codecov-action@v5
         with:
           fail_ci_if_error: false

@@ -12,7 +12,7 @@ import type { Backoff, Job } from "../types.js";
 import type { SafeEmitter } from "./emitter.js";
 import type { Notifier } from "./notifier.js";
 import { type JobRow, type Lease, PgQueueStore } from "./pg-store.js";
-import { serializeError } from "./sql.js";
+import { clampInt, MAX_TIMER_MS, serializeError } from "./sql.js";
 import { validatePayload } from "./standard-schema.js";
 import { Wakeup } from "./wakeup.js";
 
@@ -36,6 +36,8 @@ export interface WorkerConfig {
   ensureReady: () => Promise<void>;
   events: SafeEmitter<WorkerEvents>;
   notifier?: Notifier;
+  externalSignal?: AbortSignal;
+  onStop?: () => void;
 }
 
 interface RunningJob {
@@ -47,6 +49,8 @@ interface RunningJob {
 type Outcome =
   | { type: "returned"; value: unknown }
   | { type: "threw"; error: unknown };
+
+const REAP_BATCH_SIZE = 100;
 
 /**
  * One poll loop feeding `concurrency` slots. Claims are batched (`LIMIT free
@@ -61,10 +65,24 @@ export class Worker implements AsyncDisposable {
   private readonly loopPromise: Promise<void>;
   private heartbeat?: NodeJS.Timeout;
   private unsubscribe?: () => void;
+  private removeExternalAbort?: () => void;
+  private stopTimeoutMs?: number;
+  private renewing = false;
   private lastReapAt = 0;
 
   public constructor(private readonly config: WorkerConfig) {
     this.kindSet = new Set(config.kinds);
+    if (config.externalSignal) {
+      if (config.externalSignal.aborted) {
+        this.abort.abort(config.externalSignal.reason);
+      } else {
+        const signal = config.externalSignal;
+        const onAbort = () => this.abort.abort(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        this.removeExternalAbort = () =>
+          signal.removeEventListener("abort", onAbort);
+      }
+    }
     this.loopPromise = this.loop();
   }
 
@@ -75,9 +93,18 @@ export class Worker implements AsyncDisposable {
   /**
    * Stops claiming, aborts every running handler's `signal`, and waits for
    * them to settle. Handlers interrupted by shutdown are re-queued without
-   * consuming an attempt.
+   * consuming an attempt. Pass `timeoutMs` to cap waiting for hung handlers.
    */
-  public async stop(): Promise<void> {
+  public async stop(options?: { timeoutMs?: number }): Promise<void> {
+    if (options?.timeoutMs !== undefined) {
+      this.stopTimeoutMs = clampInt(
+        "timeoutMs",
+        options.timeoutMs,
+        0,
+        0,
+        MAX_TIMER_MS,
+      );
+    }
     this.abort.abort();
     await this.loopPromise;
   }
@@ -93,29 +120,36 @@ export class Worker implements AsyncDisposable {
   private async loop(): Promise<void> {
     const { config } = this;
 
-    while (!this.signal.aborted) {
-      try {
-        await config.ensureReady();
-        break;
-      } catch (error) {
-        config.events.emit("error", { error });
-        await this.wakeup.wait(config.pollIntervalMs, this.signal);
-      }
-    }
-
-    this.unsubscribe = config.notifier?.subscribe(this.kindSet, () =>
-      this.wakeup.notify(),
-    );
-    this.heartbeat = setInterval(
-      () => void this.renewLeases(),
-      Math.max(10, Math.floor(config.leaseMs / 3)),
-    );
-    this.heartbeat.unref();
-
     try {
       while (!this.signal.aborted) {
         try {
+          await config.ensureReady();
+          break;
+        } catch (error) {
+          config.events.emit("error", { error });
+          await this.wakeup.wait(config.pollIntervalMs, this.signal);
+        }
+      }
+
+      if (this.signal.aborted) {
+        return;
+      }
+
+      this.unsubscribe = config.notifier?.subscribe(this.kindSet, () =>
+        this.wakeup.notify(),
+      );
+      this.heartbeat = setInterval(
+        () => void this.renewLeases(),
+        Math.min(MAX_TIMER_MS, Math.max(10, Math.floor(config.leaseMs / 3))),
+      );
+      this.heartbeat.unref();
+
+      while (!this.signal.aborted) {
+        try {
           await this.reapIfDue();
+          if (this.signal.aborted) {
+            break;
+          }
           const free = config.concurrency - this.running.size;
           if (free <= 0) {
             await this.wakeup.wait(config.pollIntervalMs, this.signal);
@@ -126,6 +160,18 @@ export class Worker implements AsyncDisposable {
             free,
             config.leaseMs,
           );
+          if (this.signal.aborted) {
+            // stop() fired while claim() was in flight: hand jobs back unstarted.
+            await Promise.allSettled(
+              rows.map((row) =>
+                config.store.reschedule(
+                  { id: row.id, token: row.locked_by as string },
+                  { delayMs: 0, lastError: null, countAttempt: false },
+                ),
+              ),
+            );
+            break;
+          }
           for (const row of rows) {
             this.launch(row);
           }
@@ -139,13 +185,28 @@ export class Worker implements AsyncDisposable {
       }
     } finally {
       this.unsubscribe?.();
+      this.removeExternalAbort?.();
       for (const job of this.running.values()) {
         job.abort.abort(this.signal.reason);
       }
-      await Promise.allSettled(
+      const settling = Promise.allSettled(
         [...this.running.values()].map((job) => job.promise),
       );
+      if (this.stopTimeoutMs !== undefined && this.running.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          settling,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, this.stopTimeoutMs);
+            timer.unref();
+          }),
+        ]);
+        clearTimeout(timer);
+      } else {
+        await settling;
+      }
       clearInterval(this.heartbeat);
+      config.onStop?.();
     }
   }
 
@@ -155,25 +216,50 @@ export class Worker implements AsyncDisposable {
       return;
     }
     this.lastReapAt = now;
-    for (const row of await this.config.store.reapStalled()) {
-      const willRetry = row.status === "queued";
-      const job = PgQueueStore.toJob(row);
-      this.config.events.emit("jobStalled", { job, willRetry });
-      if (!willRetry) {
-        this.config.events.emit("jobFailed", {
-          job,
-          error: new StalledJobError(row.last_error ?? "Job stalled"),
-          willRetry: false,
-        });
+    while (!this.signal.aborted) {
+      const rows = await this.config.store.reapStalled(
+        this.config.kinds,
+        REAP_BATCH_SIZE,
+      );
+      for (const row of rows) {
+        const willRetry = row.status === "queued";
+        const raw = PgQueueStore.toJob(row);
+        this.config.events.emit("jobStalled", { job: raw, willRetry });
+        if (!willRetry) {
+          let job = raw;
+          const schema = this.config.definitions.get(row.kind)?.schema;
+          if (schema) {
+            try {
+              job = {
+                ...raw,
+                payload: await validatePayload(schema, raw.payload),
+              };
+            } catch {
+              // Keep raw payload if the stored data cannot be decoded.
+            }
+          }
+          this.config.events.emit("jobFailed", {
+            job,
+            error: new StalledJobError(row.last_error ?? "Job stalled"),
+            willRetry: false,
+          });
+        }
+      }
+      if (rows.length < REAP_BATCH_SIZE) {
+        break;
       }
     }
   }
 
   private async renewLeases(): Promise<void> {
+    if (this.renewing) {
+      return;
+    }
     const snapshot = [...this.running.values()];
     if (snapshot.length === 0) {
       return;
     }
+    this.renewing = true;
     try {
       const held = await this.config.store.extendLeases(
         snapshot.map((job) => job.lease),
@@ -188,6 +274,8 @@ export class Worker implements AsyncDisposable {
       }
     } catch (error) {
       this.config.events.emit("error", { error });
+    } finally {
+      this.renewing = false;
     }
   }
 
@@ -241,16 +329,20 @@ export class Worker implements AsyncDisposable {
 
     events.emit("jobStarted", { job });
 
-    const timeout =
+    const timeoutMs =
       definition.timeoutMs !== undefined
+        ? clampInt("timeoutMs", definition.timeoutMs, 0, 0, MAX_TIMER_MS)
+        : undefined;
+    const timeout =
+      timeoutMs !== undefined
         ? setTimeout(
             () =>
               abort.abort(
                 new JobTimeoutError(
-                  `Job ${row.id} timed out after ${definition.timeoutMs}ms`,
+                  `Job ${row.id} timed out after ${timeoutMs}ms`,
                 ),
               ),
-            definition.timeoutMs,
+            timeoutMs,
           )
         : undefined;
 
@@ -317,6 +409,7 @@ export class Worker implements AsyncDisposable {
     // Interrupted by stop(): hand the job back without consuming an attempt.
     if (
       this.signal.aborted &&
+      abort.signal.aborted &&
       !(abortReason instanceof JobTimeoutError) &&
       !(abortReason instanceof LeaseLostError)
     ) {

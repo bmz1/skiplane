@@ -19,11 +19,13 @@ import {
 import {
   type AnyJobDefinition,
   defineJob as defineCoreJob,
+  type JobDefinition,
   type JobOptions,
 } from "./define-job.js";
 import {
   type EnqueueOptions,
   type EnqueueResult,
+  SKIP_ENQUEUE_VALIDATION,
   Skiplane,
   type SkiplaneOptions,
   type Worker,
@@ -141,9 +143,14 @@ export function defineJob<
   return Object.freeze({ ...definition, name, _tag: "EffectJobDefinition" });
 }
 
+type CoreJobOf<D> =
+  D extends EffectJobDefinition<infer TName, infer TSchema, infer _E, infer _R>
+    ? JobDefinition<TName, unknown, TSchema["Type"]>
+    : never;
+
 export interface SkiplaneService<J extends readonly AnyEffectJob[]> {
   /** The underlying promise client, e.g. for `client.on("jobFailed", ...)`. */
-  readonly client: Skiplane<readonly AnyJobDefinition[]>;
+  readonly client: Skiplane<readonly CoreJobOf<J[number]>[]>;
 
   /**
    * Encodes the payload with the job's schema (so `Date`, `BigInt`, branded
@@ -268,10 +275,10 @@ export const make = <const J extends readonly AnyEffectJob[]>(
 
     const client = yield* Effect.acquireRelease(
       Effect.sync(() => new Skiplane({ ...options, jobs: coreJobs })),
-      (skiplane) => Effect.promise(() => skiplane.close()),
+      (skiplane) => Effect.promise(() => skiplane.close().catch(() => {})),
     );
 
-    const resolve = (job: AnyEffectJob | string) => {
+    const resolve = (job: AnyEffectJob | string, operation: string) => {
       const definition = definitions.get(
         typeof job === "string" ? job : job.name,
       );
@@ -279,7 +286,7 @@ export const make = <const J extends readonly AnyEffectJob[]>(
         ? Effect.succeed(definition)
         : Effect.fail(
             new SkiplaneError({
-              operation: "enqueue",
+              operation,
               cause: new Error(
                 `Job "${typeof job === "string" ? job : job.name}" is not registered.`,
               ),
@@ -296,12 +303,15 @@ export const make = <const J extends readonly AnyEffectJob[]>(
         opts?: EnqueueOptions,
       ) =>
         Effect.gen(function* () {
-          const definition = yield* resolve(job);
+          const definition = yield* resolve(job, "enqueue");
           const encoded = yield* Schema.encodeEffect(codecOf(definition.name))(
             payload,
           );
           return yield* attempt("enqueue", () =>
-            client.enqueue(definition.name, encoded, opts),
+            client.enqueue(definition.name, encoded, {
+              ...opts,
+              [SKIP_ENQUEUE_VALIDATION]: true,
+            } as EnqueueOptions),
           );
         }),
 
@@ -311,18 +321,21 @@ export const make = <const J extends readonly AnyEffectJob[]>(
         opts?: Omit<EnqueueOptions, "dedupeKey">,
       ) =>
         Effect.gen(function* () {
-          const definition = yield* resolve(job);
+          const definition = yield* resolve(job, "enqueueMany");
           const encode = Schema.encodeEffect(codecOf(definition.name));
           const encoded = yield* Effect.forEach(payloads, (p) => encode(p));
           return yield* attempt("enqueueMany", () =>
-            client.enqueueMany(definition.name, encoded, opts),
+            client.enqueueMany(definition.name, encoded, {
+              ...opts,
+              [SKIP_ENQUEUE_VALIDATION]: true,
+            } as Omit<EnqueueOptions, "dedupeKey">),
           );
         }),
 
       work: (opts?: Omit<WorkOptions<string>, "signal">) =>
         Effect.acquireRelease(
           Effect.sync(() => client.work(opts)),
-          (worker) => Effect.promise(() => worker.stop()),
+          (worker) => Effect.promise(() => worker.stop().catch(() => {})),
         ),
 
       getJob: (id: string) =>

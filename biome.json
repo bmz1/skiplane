@@ -5,7 +5,7 @@
     "indentWidth": 2
   },
   "files": {
-    "includes": ["src/**/*"]
+    "includes": ["src/**/*", "tests/**/*", "examples/**/*"]
   },
   "linter": {
     "rules": {

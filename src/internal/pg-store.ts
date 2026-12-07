@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 
+import { DuplicateJobError } from "../errors.js";
 import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
 import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 
@@ -85,10 +86,13 @@ export class PgQueueStore {
          FROM input
          ON CONFLICT DO NOTHING
          RETURNING id, kind, available_at
+       ), notified AS MATERIALIZED (
+         SELECT COUNT(pg_notify($9, kind)) AS n
+         FROM (SELECT DISTINCT kind FROM ins WHERE available_at <= NOW()) k
        )
-       SELECT ins.id,
-              CASE WHEN ins.available_at <= NOW() THEN pg_notify($9, ins.kind) END AS notified
-       FROM ins`,
+       SELECT ins.id
+       FROM ins
+       CROSS JOIN notified`,
       [
         ids,
         jobs.map((j) => j.kind),
@@ -163,24 +167,35 @@ export class PgQueueStore {
    * Requeues (or fails, if out of attempts) jobs whose lease expired.
    * Runs from every worker; SKIP LOCKED keeps concurrent reapers cheap.
    */
-  public async reapStalled(limit = 100): Promise<JobRow[]> {
+  public async reapStalled(
+    kinds: readonly string[],
+    limit = 100,
+  ): Promise<JobRow[]> {
     const result = await this.pool.query<JobRow>(
-      `UPDATE ${this.table} j
-       SET status = CASE WHEN j.attempts >= j.max_attempts THEN 'failed' ELSE 'queued' END,
-           finished_at = CASE WHEN j.attempts >= j.max_attempts THEN NOW() END,
-           available_at = NOW(),
-           locked_by = NULL,
-           locked_until = NULL,
-           updated_at = NOW(),
-           last_error = $2
-       WHERE j.id IN (
-         SELECT id FROM ${this.table}
-         WHERE status = 'processing' AND locked_until < NOW()
-         FOR UPDATE SKIP LOCKED
-         LIMIT $1
+      `WITH reaped AS (
+         UPDATE ${this.table} j
+         SET status = CASE WHEN j.attempts >= j.max_attempts THEN 'failed' ELSE 'queued' END,
+             finished_at = CASE WHEN j.attempts >= j.max_attempts THEN NOW() END,
+             available_at = CASE WHEN j.attempts >= j.max_attempts THEN j.available_at ELSE NOW() END,
+             locked_by = NULL,
+             locked_until = NULL,
+             updated_at = NOW(),
+             last_error = $2
+         WHERE j.id IN (
+           SELECT id FROM ${this.table}
+           WHERE status = 'processing' AND kind = ANY($3::text[]) AND locked_until < NOW()
+           FOR UPDATE SKIP LOCKED
+           LIMIT $1
+         )
+         RETURNING j.*
+       ), notified AS MATERIALIZED (
+         SELECT COUNT(pg_notify($4, kind)) AS n
+         FROM (SELECT DISTINCT kind FROM reaped WHERE status = 'queued') k
        )
-       RETURNING j.*`,
-      [limit, STALLED_ERROR],
+       SELECT reaped.*
+       FROM reaped
+       CROSS JOIN notified`,
+      [limit, STALLED_ERROR, kinds, this.channel],
     );
     return result.rows;
   }
@@ -226,18 +241,23 @@ export class PgQueueStore {
     },
   ): Promise<boolean> {
     const result = await this.pool.query(
-      `UPDATE ${this.table}
-       SET status = 'queued',
-           attempts = attempts - CASE WHEN $4 THEN 0 ELSE 1 END,
-           available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
-           updated_at = NOW(), last_error = $5, locked_by = NULL, locked_until = NULL
-       WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
+      `WITH upd AS (
+         UPDATE ${this.table}
+         SET status = 'queued',
+             attempts = attempts - CASE WHEN $4 THEN 0 ELSE 1 END,
+             available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+             updated_at = NOW(), last_error = $5, locked_by = NULL, locked_until = NULL
+         WHERE id = $1 AND locked_by = $2 AND status = 'processing'
+         RETURNING kind, available_at
+       )
+       SELECT CASE WHEN available_at <= NOW() THEN pg_notify($6, kind) END AS notified FROM upd`,
       [
         lease.id,
         lease.token,
         Math.round(options.delayMs),
         options.countAttempt,
         options.lastError,
+        this.channel,
       ],
     );
     return result.rowCount === 1;
@@ -270,18 +290,28 @@ export class PgQueueStore {
     runAt: Date | null,
     delayMs: number,
   ): Promise<boolean> {
-    const result = await this.pool.query(
-      `WITH upd AS (
-         UPDATE ${this.table}
-         SET status = 'queued', attempts = 0, finished_at = NULL, updated_at = NOW(),
-             available_at = COALESCE($2::timestamptz, NOW() + ($3 * INTERVAL '1 millisecond'))
-         WHERE id = $1 AND status IN ('failed', 'cancelled')
-         RETURNING kind, available_at
-       )
-       SELECT CASE WHEN available_at <= NOW() THEN pg_notify($4, kind) END AS notified FROM upd`,
-      [id, runAt, delayMs, this.channel],
-    );
-    return result.rowCount === 1;
+    try {
+      const result = await this.pool.query(
+        `WITH upd AS (
+           UPDATE ${this.table}
+           SET status = 'queued', attempts = 0, started_at = NULL,
+               finished_at = NULL, last_error = NULL, updated_at = NOW(),
+               available_at = COALESCE($2::timestamptz, NOW() + ($3 * INTERVAL '1 millisecond'))
+           WHERE id = $1 AND status IN ('failed', 'cancelled')
+           RETURNING kind, available_at
+         )
+         SELECT CASE WHEN available_at <= NOW() THEN pg_notify($4, kind) END AS notified FROM upd`,
+        [id, runAt, delayMs, this.channel],
+      );
+      return result.rowCount === 1;
+    } catch (error) {
+      if ((error as { code?: string })?.code === "23505") {
+        throw new DuplicateJobError(
+          `Job ${id} could not be retried because an active job with the same dedupeKey already exists.`,
+        );
+      }
+      throw error;
+    }
   }
 
   /** Deletes finished jobs in batches; returns how many were removed. */

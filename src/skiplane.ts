@@ -12,7 +12,14 @@ import { SafeEmitter } from "./internal/emitter.js";
 import { MigrationController } from "./internal/migration-controller.js";
 import { Notifier } from "./internal/notifier.js";
 import { type NewJob, PgQueueStore } from "./internal/pg-store.js";
-import { assertValidIdentifier, derivedIdentifier } from "./internal/sql.js";
+import {
+  assertValidIdentifier,
+  clampInt,
+  derivedIdentifier,
+  MAX_INT4,
+  MAX_TIMER_MS,
+  MIN_INT4,
+} from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import type {
@@ -86,6 +93,9 @@ export interface WorkOptions<TName extends string = string> {
   signal?: AbortSignal;
 }
 
+/** @internal Used by `skiplane/effect` after `Schema.encodeEffect` already validated. */
+export const SKIP_ENQUEUE_VALIDATION = Symbol("skiplane.skipEnqueueValidation");
+
 export type { Worker };
 
 type Defs<J extends readonly AnyJobDefinition[]> = J[number];
@@ -121,6 +131,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   private readonly definitions = new Map<string, AnyJobDefinition>();
   private readonly events = new SafeEmitter<WorkerEvents>();
   private readonly workers = new Set<Worker>();
+  private closePromise?: Promise<void>;
   private readonly settings: {
     autoMigrate: boolean;
     defaultMaxAttempts: number;
@@ -141,6 +152,9 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     }
     this.pool = options.pool ?? new Pool({ connectionString });
     this.ownsPool = options.pool === undefined;
+    if (this.ownsPool) {
+      this.pool.on("error", (error) => this.events.emit("error", { error }));
+    }
 
     for (const definition of options.jobs) {
       if (this.definitions.has(definition.name)) {
@@ -157,10 +171,22 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
     this.settings = {
       autoMigrate: options.autoMigrate ?? true,
-      defaultMaxAttempts: Math.max(1, options.defaultMaxAttempts ?? 5),
+      defaultMaxAttempts: clampInt(
+        "defaultMaxAttempts",
+        options.defaultMaxAttempts,
+        5,
+        1,
+        MAX_INT4,
+      ),
       backoff: options.backoff ?? exponentialBackoff(),
-      leaseMs: Math.max(100, options.leaseMs ?? 30_000),
-      pollIntervalMs: Math.max(10, options.pollIntervalMs ?? 1_000),
+      leaseMs: clampInt("leaseMs", options.leaseMs, 30_000, 100, MAX_TIMER_MS),
+      pollIntervalMs: clampInt(
+        "pollIntervalMs",
+        options.pollIntervalMs,
+        1_000,
+        10,
+        MAX_TIMER_MS,
+      ),
     };
     this.store = new PgQueueStore(this.pool, tableName);
     this.migrations = new MigrationController(
@@ -292,33 +318,26 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       store: this.store,
       definitions: this.definitions,
       kinds,
-      concurrency: Math.max(1, options.concurrency ?? 1),
-      pollIntervalMs: Math.max(
+      concurrency: clampInt("concurrency", options.concurrency, 1, 1, MAX_INT4),
+      pollIntervalMs: clampInt(
+        "pollIntervalMs",
+        options.pollIntervalMs,
+        this.settings.pollIntervalMs,
         10,
-        options.pollIntervalMs ?? this.settings.pollIntervalMs,
+        MAX_TIMER_MS,
       ),
       leaseMs: this.settings.leaseMs,
       defaultBackoff: this.settings.backoff,
       ensureReady: () => this.ensureMigrations(),
       events: this.events,
       notifier: this.notifier,
+      externalSignal: options.signal,
+      onStop: () => {
+        this.workers.delete(worker);
+      },
     });
-    this.workers.add(worker);
-
-    const stop = worker.stop.bind(worker);
-    worker.stop = async () => {
-      await stop();
-      this.workers.delete(worker);
-    };
-
-    if (options.signal) {
-      if (options.signal.aborted) {
-        void worker.stop();
-      } else {
-        options.signal.addEventListener("abort", () => void worker.stop(), {
-          once: true,
-        });
-      }
+    if (!options.signal?.aborted) {
+      this.workers.add(worker);
     }
     return worker;
   }
@@ -349,8 +368,12 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     id: string,
     options: { runAt?: Date; delayMs?: number } = {},
   ): Promise<boolean> {
+    if (options.runAt && options.delayMs !== undefined) {
+      throw new Error("Pass either runAt or delayMs, not both.");
+    }
+    const delayMs = clampInt("delayMs", options.delayMs, 0, 0);
     await this.ensureMigrations();
-    return this.store.requeue(id, options.runAt ?? null, options.delayMs ?? 0);
+    return this.store.requeue(id, options.runAt ?? null, delayMs);
   }
 
   /** Deletes finished jobs older than `olderThanMs` (by `finishedAt`). */
@@ -363,12 +386,20 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     kind?: Names<J>;
     batchSize?: number;
   }): Promise<number> {
+    const olderThanMs = clampInt("olderThanMs", options.olderThanMs, 0, 0);
+    const batchSize = clampInt(
+      "batchSize",
+      options.batchSize,
+      10_000,
+      1,
+      MAX_INT4,
+    );
     await this.ensureMigrations();
     return this.store.prune({
-      olderThanMs: Math.max(0, options.olderThanMs),
+      olderThanMs,
       statuses: options.statuses ?? ["completed", "cancelled"],
       kind: options.kind ?? null,
-      batchSize: Math.max(1, options.batchSize ?? 10_000),
+      batchSize,
     });
   }
 
@@ -378,12 +409,15 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   }
 
   /** Stops all workers, closes the LISTEN connection and an owned pool. */
-  public async close(): Promise<void> {
-    await Promise.all([...this.workers].map((worker) => worker.stop()));
-    await this.notifier?.close();
-    if (this.ownsPool) {
-      await this.pool.end();
-    }
+  public close(): Promise<void> {
+    this.closePromise ??= (async () => {
+      await Promise.all([...this.workers].map((worker) => worker.stop()));
+      await this.notifier?.close();
+      if (this.ownsPool && !this.pool.ended) {
+        await this.pool.end();
+      }
+    })();
+    return this.closePromise;
   }
 
   public [Symbol.asyncDispose](): Promise<void> {
@@ -409,22 +443,34 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     }
     // Validate eagerly so bad payloads fail at the call site, not in a worker.
     // The input is stored; workers decode it with the same schema.
-    if (definition.schema) {
+    if (
+      definition.schema &&
+      !(options as { [SKIP_ENQUEUE_VALIDATION]?: boolean })[
+        SKIP_ENQUEUE_VALIDATION
+      ]
+    ) {
       await validatePayload(definition.schema, payload);
     }
     return {
       kind: definition.name,
       payload,
-      priority: options.priority ?? definition.priority ?? 0,
-      maxAttempts: Math.max(
+      priority: clampInt(
+        "priority",
+        options.priority,
+        definition.priority ?? 0,
+        MIN_INT4,
+        MAX_INT4,
+      ),
+      maxAttempts: clampInt(
+        "maxAttempts",
+        options.maxAttempts,
+        definition.maxAttempts ?? this.settings.defaultMaxAttempts,
         1,
-        options.maxAttempts ??
-          definition.maxAttempts ??
-          this.settings.defaultMaxAttempts,
+        MAX_INT4,
       ),
       dedupeKey: options.dedupeKey ?? null,
       runAt: options.runAt ?? null,
-      delayMs: Math.max(0, Math.round(options.delayMs ?? 0)),
+      delayMs: clampInt("delayMs", options.delayMs, 0, 0),
     };
   }
 

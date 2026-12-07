@@ -16,7 +16,9 @@ export class Notifier {
   private readonly subscribers = new Set<Subscriber>();
   private client?: PoolClient;
   private connecting?: Promise<void>;
+  private closing?: Promise<void>;
   private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAttempt = 0;
   private closed = false;
   private readonly released = new WeakSet<PoolClient>();
 
@@ -45,21 +47,24 @@ export class Notifier {
     return this.connecting ?? Promise.resolve();
   }
 
-  public async close(): Promise<void> {
+  public close(): Promise<void> {
     this.closed = true;
     clearTimeout(this.reconnectTimer);
+    this.closing ??= this.doClose().finally(() => {
+      this.closing = undefined;
+    });
+    return this.closing;
+  }
+
+  private async doClose(): Promise<void> {
     await this.connecting;
+    if (!this.closed) {
+      return;
+    }
     const client = this.client;
     this.client = undefined;
     if (client) {
-      client.removeAllListeners("notification");
-      client.removeAllListeners("error");
-      try {
-        await client.query(`UNLISTEN ${quoteIdentifier(this.channel)}`);
-        client.release();
-      } catch (error) {
-        client.release(error as Error);
-      }
+      await this.unlistenAndRelease(client);
     }
   }
 
@@ -74,6 +79,10 @@ export class Notifier {
   }
 
   private async doConnect(): Promise<void> {
+    await this.closing;
+    if (this.client || this.closed) {
+      return;
+    }
     let client: PoolClient | undefined;
     try {
       client = await this.pool.connect();
@@ -81,15 +90,33 @@ export class Notifier {
       client.on("error", (error) => this.drop(client, error));
       await client.query(`LISTEN ${quoteIdentifier(this.channel)}`);
       if (this.closed) {
-        client.removeAllListeners();
-        client.release();
+        await this.unlistenAndRelease(client);
         return;
       }
+      this.reconnectAttempt = 0;
       this.client = client;
       // Jobs may have arrived while we were not listening.
       this.wakeAll();
     } catch (error) {
       this.drop(client, error);
+    }
+  }
+
+  private async unlistenAndRelease(client: PoolClient): Promise<void> {
+    if (this.released.has(client)) {
+      return;
+    }
+    this.released.add(client);
+    const ignoreError = () => {};
+    client.removeAllListeners("notification");
+    client.removeAllListeners("error");
+    client.on("error", ignoreError); // late socket errors during/after UNLISTEN
+    try {
+      await client.query(`UNLISTEN ${quoteIdentifier(this.channel)}`);
+      client.off("error", ignoreError);
+      client.release();
+    } catch (error) {
+      client.release(error instanceof Error ? error : new Error(String(error)));
     }
   }
 
@@ -106,11 +133,13 @@ export class Notifier {
       client.release(error instanceof Error ? error : new Error(String(error)));
     }
     if (!this.closed && this.subscribers.size > 0) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = setTimeout(
-        () => void this.connect(),
-        this.reconnectDelayMs,
+      const delay = Math.min(
+        30_000,
+        this.reconnectDelayMs * 2 ** this.reconnectAttempt,
       );
+      this.reconnectAttempt += 1;
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = setTimeout(() => void this.connect(), delay);
       this.reconnectTimer.unref();
     }
   }
