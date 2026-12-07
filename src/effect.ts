@@ -2,7 +2,7 @@
  * Effect v4 integration: `import * as SkiplaneEffect from "skiplane/effect"`.
  *
  * `effect` is an optional peer dependency. Only this entry point imports it,
- * so the core `skiplane` package stays dependency-free.
+ * so the core `skiplane` entry never loads `effect`.
  */
 import {
   Cause,
@@ -143,13 +143,19 @@ export function defineJob<
   return Object.freeze({ ...definition, name, _tag: "EffectJobDefinition" });
 }
 
+// The core client stores payloads as given, so it takes the JSON-encoded
+// form (`Schema.toCodecJson`), not the schema's `Type`.
 type CoreJobOf<D> =
   D extends EffectJobDefinition<infer TName, infer TSchema, infer _E, infer _R>
-    ? JobDefinition<TName, unknown, TSchema["Type"]>
+    ? JobDefinition<TName, Schema.Json, TSchema["Type"]>
     : never;
 
 export interface SkiplaneService<J extends readonly AnyEffectJob[]> {
-  /** The underlying promise client, e.g. for `client.on("jobFailed", ...)`. */
+  /**
+   * The underlying promise client, e.g. for `client.on("jobFailed", ...)`.
+   * Its `enqueue` takes already-encoded JSON payloads; prefer the service's
+   * `enqueue`, which encodes `Date`, `BigInt`, etc. for you.
+   */
   readonly client: Skiplane<readonly CoreJobOf<J[number]>[]>;
 
   /**
