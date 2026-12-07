@@ -130,7 +130,13 @@ describe("skiplane/effect", () => {
         sendAt: at,
       });
       yield* Effect.promise(() => waitFor(() => sent[0]?.span));
-      const raw = yield* Effect.promise(() => jobs.client.getJob(id));
+      // The handler has run, but its completion is persisted afterwards.
+      const raw = yield* Effect.promise(() =>
+        waitFor(async () => {
+          const job = await jobs.client.getJob(id);
+          return job?.status === "completed" && job;
+        }),
+      );
       const decoded = yield* jobs.getJob(id);
       return { raw, decoded };
     }).pipe(
