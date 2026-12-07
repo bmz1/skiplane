@@ -43,6 +43,11 @@ export interface WorkerConfig {
 interface RunningJob {
   lease: Lease;
   abort: AbortController;
+  /**
+   * Local (monotonic) time by which the lease is known to have expired,
+   * measured from when the claim or last successful renewal was *sent*.
+   */
+  leaseExpiresAt: number;
   promise: Promise<void>;
 }
 
@@ -155,6 +160,7 @@ export class Worker implements AsyncDisposable {
             await this.wakeup.wait(config.pollIntervalMs, this.signal);
             continue;
           }
+          const claimedAt = performance.now();
           const rows = await config.store.claim(
             config.kinds,
             free,
@@ -173,7 +179,7 @@ export class Worker implements AsyncDisposable {
             break;
           }
           for (const row of rows) {
-            this.launch(row);
+            this.launch(row, claimedAt + config.leaseMs);
           }
           if (rows.length < free) {
             await this.wakeup.wait(config.pollIntervalMs, this.signal);
@@ -252,6 +258,7 @@ export class Worker implements AsyncDisposable {
   }
 
   private async renewLeases(): Promise<void> {
+    // A slow renewal must not pile up behind the next tick.
     if (this.renewing) {
       return;
     }
@@ -260,13 +267,16 @@ export class Worker implements AsyncDisposable {
       return;
     }
     this.renewing = true;
+    const sentAt = performance.now();
     try {
       const held = await this.config.store.extendLeases(
         snapshot.map((job) => job.lease),
         this.config.leaseMs,
       );
       for (const job of snapshot) {
-        if (!held.has(job.lease.id)) {
+        if (held.has(job.lease.id)) {
+          job.leaseExpiresAt = sentAt + this.config.leaseMs;
+        } else {
           job.abort.abort(
             new LeaseLostError(`Lease lost for job ${job.lease.id}`),
           );
@@ -277,12 +287,26 @@ export class Worker implements AsyncDisposable {
     } finally {
       this.renewing = false;
     }
+    // If renewals keep failing (DB unreachable, partition), another worker may
+    // already have re-claimed the job: tell the handler to stop rather than
+    // run it twice concurrently without knowing.
+    const now = performance.now();
+    for (const job of snapshot) {
+      if (now >= job.leaseExpiresAt && !job.abort.signal.aborted) {
+        job.abort.abort(
+          new LeaseLostError(
+            `Lease for job ${job.lease.id} expired: heartbeats could not be renewed`,
+          ),
+        );
+      }
+    }
   }
 
-  private launch(row: JobRow): void {
+  private launch(row: JobRow, leaseExpiresAt: number): void {
     const entry = {
       lease: { id: row.id, token: row.locked_by as string },
       abort: new AbortController(),
+      leaseExpiresAt,
     } as RunningJob;
     this.running.set(row.id, entry);
     entry.promise = this.process(row, entry)
