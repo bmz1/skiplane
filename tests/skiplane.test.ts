@@ -150,6 +150,35 @@ describe("enqueue + work", () => {
     expect(order).toEqual(["urgent", "slow"]);
   });
 
+  it("claims across kinds in global priority order, up to the limit", async () => {
+    const a = defineJob("a", { handler: async () => {} });
+    const b = defineJob("b", { handler: async () => {} });
+    const s = makeSkiplane({ jobs: [a, b] });
+    await s.enqueue(a, undefined, { priority: 1 });
+    await s.enqueue(b, undefined, { priority: 3 });
+    await s.enqueue(a, undefined, { priority: 2 });
+    await s.enqueue(b, undefined, { priority: 0 });
+    const store = (
+      s as unknown as {
+        store: {
+          claim: (
+            k: string[],
+            n: number,
+            l: number,
+          ) => Promise<{ kind: string; priority: number }[]>;
+        };
+      }
+    ).store;
+    const claimed = await store.claim(["a", "b"], 3, 30_000);
+    expect(claimed.map((r) => [r.kind, r.priority])).toEqual([
+      ["b", 3],
+      ["a", 2],
+      ["a", 1],
+    ]);
+    const metrics = await s.metrics();
+    expect(metrics.statusCounts).toMatchObject({ queued: 1, processing: 3 });
+  });
+
   it("batches claims across concurrency slots", async () => {
     let active = 0;
     let peak = 0;
@@ -512,6 +541,32 @@ describe("leases", () => {
     expect(reason).toBeInstanceOf(LeaseLostError);
     expect(errors[0]).toBeInstanceOf(LeaseLostError);
     expect((await row(table, id)).status).toBe("processing");
+  });
+});
+
+describe("leases (heartbeat failure)", () => {
+  it("aborts the handler once its lease expires locally because renewals keep failing", async () => {
+    let reason: unknown;
+    const job = defineJob("partitioned", {
+      handler: async (_j, { signal }) => {
+        await waitFor(() => signal.aborted, 2000);
+        reason = signal.reason;
+      },
+    });
+    const s = makeSkiplane({ jobs: [job], leaseMs: 150 });
+    const store = (
+      s as unknown as {
+        store: { extendLeases: (...a: unknown[]) => Promise<Set<string>> };
+      }
+    ).store;
+    store.extendLeases = () => Promise.reject(new Error("ECONNRESET"));
+    await s.enqueue(job, undefined);
+    s.work();
+    await waitFor(() => reason, 2000);
+    expect(reason).toBeInstanceOf(LeaseLostError);
+    expect(String((reason as Error).message)).toMatch(
+      /heartbeats could not be renewed/,
+    );
   });
 });
 
