@@ -570,6 +570,118 @@ describe("leases (heartbeat failure)", () => {
   });
 });
 
+describe("batched outcomes", () => {
+  type Store = {
+    claim: (
+      k: string[],
+      n: number,
+      l: number,
+    ) => Promise<{ id: string; locked_by: string }[]>;
+    complete: (
+      lease: { id: string; token: string },
+      remove: boolean,
+    ) => Promise<boolean>;
+    fail: (lease: { id: string; token: string }, e: string) => Promise<boolean>;
+    reschedule: (
+      lease: { id: string; token: string },
+      o: { delayMs: number; lastError: string | null; countAttempt: boolean },
+    ) => Promise<boolean>;
+  };
+  const storeOf = (s: unknown) => (s as { store: Store }).store;
+
+  it("writes mixed outcomes from one tick in one statement, fenced per lease", async () => {
+    const table = tableName();
+    const s = makeSkiplane({ jobs: [noop], tableName: table });
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      ids.push((await s.enqueue(noop, undefined)).id);
+    }
+    const store = storeOf(s);
+    const rows = await store.claim(["noop"], 5, 30_000);
+    const lease = (id: string) => {
+      const r = rows.find((x) => x.id === id) as {
+        id: string;
+        locked_by: string;
+      };
+      return { id, token: r.locked_by };
+    };
+    const [a, b, c, d, e] = ids as [string, string, string, string, string];
+    await testPool.query(
+      `UPDATE "${table}" SET locked_by = gen_random_uuid() WHERE id = $1`,
+      [e],
+    );
+    const spy = vi.spyOn(
+      (s as unknown as { pool: { query: (...a: unknown[]) => unknown } }).pool,
+      "query",
+    );
+    const results = await Promise.all([
+      store.complete(lease(a), false),
+      store.complete(lease(b), true),
+      store.fail(lease(c), "boom"),
+      store.reschedule(lease(d), {
+        delayMs: 60_000,
+        lastError: "later",
+        countAttempt: false,
+      }),
+      store.complete({ id: e, token: lease(e).token }, false),
+    ]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    expect(results).toEqual([true, true, true, true, false]);
+
+    const ra = await row(table, a);
+    expect(ra.status).toBe("completed");
+    expect(ra.finished_at).not.toBeNull();
+    expect(ra.locked_by).toBeNull();
+    const rb = await testPool.query(`SELECT 1 FROM "${table}" WHERE id = $1`, [
+      b,
+    ]);
+    expect(rb.rowCount).toBe(0);
+    const rc = await row(table, c);
+    expect([rc.status, rc.last_error]).toEqual(["failed", "boom"]);
+    const rd = await row(table, d);
+    expect([rd.status, rd.attempts, rd.last_error]).toEqual([
+      "queued",
+      0,
+      "later",
+    ]);
+    expect(new Date(rd.available_at).getTime()).toBeGreaterThan(
+      Date.now() + 30_000,
+    );
+    expect((await row(table, e)).status).toBe("processing");
+  });
+
+  it("keeps every outcome correct when many jobs finish at once", async () => {
+    const table = tableName();
+    const job = defineJob("mixed", {
+      maxAttempts: 1,
+      handler: async (j: Job<{ mode: string }>) => {
+        await wait(5);
+        if (j.payload.mode === "fail") return fail("nope");
+        if (j.payload.mode === "throw") throw new Error("thrown");
+        if (j.payload.mode === "retry") return retry({ delayMs: 60_000 });
+      },
+    });
+    const s = makeSkiplane({ jobs: [job], tableName: table });
+    const modes = ["ok", "fail", "throw", "retry"];
+    await s.enqueueMany(
+      job,
+      Array.from({ length: 200 }, (_, i) => ({ mode: modes[i % 4] as string })),
+    );
+    s.work({ concurrency: 50 });
+    await waitFor(async () => {
+      const m = await s.metrics();
+      return m.statusCounts.processing === 0 && m.statusCounts.queued === 50;
+    }, 10_000);
+    const m = await s.metrics();
+    expect(m.statusCounts).toMatchObject({
+      completed: 50,
+      failed: 100,
+      queued: 50,
+    });
+  });
+});
+
 describe("LISTEN/NOTIFY", () => {
   it("wakes idle workers immediately", async () => {
     const done: number[] = [];
