@@ -5,10 +5,15 @@ import { Pool } from "pg";
 import { MigrationController } from "./internal/migration-controller.js";
 import { PgQueueStore } from "./internal/pg-store.js";
 import { assertValidIdentifier } from "./internal/sql.js";
-import { WorkerPool, type WorkerController } from "./internal/worker-pool.js";
+import {
+  type StandardSchemaV1,
+  validatePayload,
+} from "./internal/standard-schema.js";
+import { type WorkerController, WorkerPool } from "./internal/worker-pool.js";
 import type {
   Job,
   JobHandler,
+  Queryable,
   QueueEventListener,
   QueueEventName,
   QueueMetrics,
@@ -25,6 +30,25 @@ export interface JobQueueOptions {
   concurrency?: number;
   autoMigrate?: boolean;
   migrationsTableName?: string;
+  /**
+   * How long a claimed job stays reserved without a heartbeat before another
+   * worker may re-claim it (crash recovery). Running jobs heartbeat every
+   * `leaseMs / 3`. Default 30s.
+   */
+  leaseMs?: number;
+}
+
+/**
+ * Kept separate from {@link JobQueueOptions} so that options objects typed
+ * without a schema stay assignable to any `JobQueue<TPayload>`.
+ */
+export interface JobQueueSchemaOptions<TPayload, TInput = TPayload> {
+  /**
+   * Any Standard Schema (Zod, Valibot, ArkType, Effect `Schema.toStandardSchemaV1`).
+   * Validates on `enqueue` and decodes before the handler runs; jobs whose
+   * stored payload no longer matches fail permanently instead of retrying.
+   */
+  schema?: StandardSchemaV1<TInput, TPayload>;
 }
 
 export interface EnqueueOptions {
@@ -32,6 +56,12 @@ export interface EnqueueOptions {
   queueName?: string;
   runAt?: Date;
   maxAttempts?: number;
+  /**
+   * Enqueue on this client — typically a `PoolClient` inside your own
+   * `BEGIN ... COMMIT` — so the job is only visible if your transaction
+   * commits (transactional outbox).
+   */
+  client?: Queryable;
 }
 
 export interface WorkerOptions {
@@ -41,7 +71,14 @@ export interface WorkerOptions {
   queueName?: string;
 }
 
-export type { Job, JobHandler, JobStatus, QueueMetrics } from "./types.js";
+export type {
+  Job,
+  JobContext,
+  JobHandler,
+  JobStatus,
+  Queryable,
+  QueueMetrics,
+} from "./types.js";
 export type {
   QueueEvents,
   QueueEventListener,
@@ -58,18 +95,24 @@ interface QueueConfig {
   autoMigrate: boolean;
   retryBackoff: (attempt: number) => number;
   migrationsTableName: string;
+  leaseMs: number;
 }
 
-export class JobQueue<TPayload = unknown> {
+export class JobQueue<TPayload = unknown, TInput = TPayload>
+  implements AsyncDisposable
+{
   private readonly pool: Pool;
   private readonly ownsPool: boolean;
   private readonly config: QueueConfig;
   private readonly store: PgQueueStore<TPayload>;
   private readonly migrations: MigrationController;
   private readonly events = new EventEmitter();
+  private readonly schema?: StandardSchemaV1<TInput, TPayload>;
   private workerPool?: WorkerPool<TPayload>;
 
-  public constructor(options: JobQueueOptions = {}) {
+  public constructor(
+    options: JobQueueOptions & JobQueueSchemaOptions<TPayload, TInput> = {},
+  ) {
     const pool = options.pool;
     const connectionString =
       options.connectionString ??
@@ -103,7 +146,9 @@ export class JobQueue<TPayload = unknown> {
         options.retryBackoff ??
         ((attempt) => Math.min(60000, 2 ** (attempt - 1) * 1000)),
       migrationsTableName,
+      leaseMs: Math.max(100, options.leaseMs ?? 30_000),
     };
+    this.schema = options.schema;
 
     this.store = new PgQueueStore<TPayload>(this.pool, {
       tableName: this.config.tableName,
@@ -155,11 +200,21 @@ export class JobQueue<TPayload = unknown> {
     }
   }
 
+  /** `await using queue = new JobQueue(...)` */
+  public [Symbol.asyncDispose](): Promise<void> {
+    return this.destroy();
+  }
+
   public async enqueue(
-    payload: TPayload,
+    payload: TInput,
     options: EnqueueOptions = {},
   ): Promise<string> {
-    await this.ensureMigrations({ allowAuto: this.config.autoMigrate });
+    await this.ensureMigrations();
+    // Validate eagerly so bad payloads fail at the call site, not in a worker.
+    // The original input is stored; the handler receives the decoded output.
+    if (this.schema) {
+      await validatePayload(this.schema, payload);
+    }
 
     const id = options.id ?? randomUUID();
     const queueName = options.queueName ?? this.config.queueName;
@@ -174,6 +229,7 @@ export class JobQueue<TPayload = unknown> {
       queueName,
       availableAt,
       maxAttempts,
+      client: options.client,
     });
   }
 
@@ -197,21 +253,23 @@ export class JobQueue<TPayload = unknown> {
       options.concurrency ?? this.config.concurrency,
     );
 
-    const ensureReady = async (): Promise<void> => {
-      await this.ensureMigrations({ allowAuto: this.config.autoMigrate });
-    };
-
+    const { schema } = this;
     this.workerPool = new WorkerPool<TPayload>(this.store, {
       pollIntervalMs,
       concurrency,
       queueName,
-      ensureReady,
+      leaseMs: this.config.leaseMs,
+      ensureReady: () => this.ensureMigrations(),
       retryBackoff: this.config.retryBackoff,
       serializeError: this.serializeError,
+      decodePayload: schema ? (raw) => validatePayload(schema, raw) : undefined,
       events: this.events,
     });
 
-    const controller = this.workerPool.start(handler);
+    this.workerPool.start(handler);
+    // Route through the queue so `queue.start()` works again after the
+    // controller (or the abort signal) stops the workers.
+    const controller: WorkerController = { stop: () => this.stop() };
 
     if (options.signal) {
       if (options.signal.aborted) {
@@ -231,39 +289,35 @@ export class JobQueue<TPayload = unknown> {
   }
 
   public async stop(): Promise<void> {
-    await this.workerPool?.stop();
+    const pool = this.workerPool;
     this.workerPool = undefined;
+    await pool?.stop();
   }
 
   public async getJob(id: string): Promise<Job<TPayload> | null> {
-    await this.ensureMigrations({ allowAuto: this.config.autoMigrate });
-    return this.store.getJob(id);
+    await this.ensureMigrations();
+    const job = await this.store.getJob(id);
+    if (job && this.schema) {
+      return {
+        ...job,
+        payload: await validatePayload(this.schema, job.payload),
+      };
+    }
+    return job;
   }
 
   public async getMetrics(
     queueName = this.config.queueName,
   ): Promise<QueueMetrics> {
-    await this.ensureMigrations({ allowAuto: this.config.autoMigrate });
+    await this.ensureMigrations();
     return this.store.getMetrics(queueName);
   }
 
-  private async ensureMigrations({
-    allowAuto,
-  }: {
-    allowAuto: boolean;
-  }): Promise<void> {
+  private async ensureMigrations(): Promise<void> {
     if (this.migrations.isComplete()) {
       return;
     }
-
-    if (this.config.autoMigrate || allowAuto) {
-      await this.migrations.ensure({ allowAuto: true });
-      return;
-    }
-
-    throw new Error(
-      "Migrations have not been run. Call runMigrations() before using the queue or enable autoMigrate.",
-    );
+    await this.migrations.ensure({ allowAuto: this.config.autoMigrate });
   }
 
   private serializeError(error: unknown): string {

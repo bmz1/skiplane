@@ -318,18 +318,18 @@ describe("JobQueue", () => {
     const { queue } = createQueue({ pollIntervalMs: 0 });
     await queue.runMigrations();
 
-    const originalClaim = (queue as unknown as { store: { claimJob: () => Promise<unknown> } }).store
-      .claimJob.bind((queue as unknown as { store: { claimJob: () => Promise<unknown> } }).store);
+    const originalClaim = (queue as unknown as { store: { claimJob: (q: string, l: number) => Promise<unknown> } }).store
+      .claimJob.bind((queue as unknown as { store: { claimJob: (q: string, l: number) => Promise<unknown> } }).store);
 
     let invocation = 0;
-    const store = (queue as unknown as { store: { claimJob: (queueName: string) => Promise<unknown> } })
+    const store = (queue as unknown as { store: { claimJob: (queueName: string, leaseMs: number) => Promise<unknown> } })
       .store;
-    store.claimJob = async (queueName: string) => {
+    store.claimJob = async (queueName: string, leaseMs: number) => {
       invocation += 1;
       if (invocation === 1) {
         throw new Error("claim failed");
       }
-      return originalClaim(queueName);
+      return originalClaim(queueName, leaseMs);
     };
 
     const errors: unknown[] = [];
@@ -881,6 +881,7 @@ describe("WorkerPool", () => {
       pollIntervalMs: 5,
       concurrency: 1,
       queueName: "stub",
+      leaseMs: 30_000,
       ensureReady: async () => {},
       retryBackoff: () => 0,
       serializeError: (error) => String(error),
@@ -901,6 +902,7 @@ describe("WorkerPool", () => {
       pollIntervalMs: 5,
       concurrency: 1,
       queueName: "stub",
+      leaseMs: 30_000,
       ensureReady: async () => {},
       retryBackoff: () => 0,
       serializeError: (error) => String(error),

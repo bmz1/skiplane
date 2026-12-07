@@ -1,21 +1,29 @@
 import type { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 
-import type { JobHandler, Job } from "../types.js";
-import type { PgQueueStore } from "./pg-store.js";
+import type { Job, JobHandler } from "../types.js";
+import type { JobLease, JobRow, PgQueueStore } from "./pg-store.js";
 
-interface WorkerPoolOptions {
+interface WorkerPoolOptions<TPayload> {
   pollIntervalMs: number;
   concurrency: number;
   queueName: string;
+  /** How long a claimed job stays invisible to other workers without a heartbeat. */
+  leaseMs: number;
   ensureReady: () => Promise<void>;
   retryBackoff: (attempt: number) => number;
   serializeError: (error: unknown) => string;
+  /** Turns the stored JSON into the handler's payload (schema validation). */
+  decodePayload?: (raw: unknown) => Promise<TPayload>;
   events: EventEmitter;
 }
 
 export interface WorkerController {
   stop: () => Promise<void>;
+}
+
+export class StalledJobError extends Error {
+  public override readonly name = "StalledJobError";
 }
 
 export class WorkerPool<TPayload> {
@@ -26,7 +34,7 @@ export class WorkerPool<TPayload> {
 
   public constructor(
     private readonly store: PgQueueStore<TPayload>,
-    private readonly options: WorkerPoolOptions,
+    private readonly options: WorkerPoolOptions<TPayload>,
   ) {}
 
   public start(handler: JobHandler<TPayload>): WorkerController {
@@ -48,11 +56,7 @@ export class WorkerPool<TPayload> {
       promises.push(this.runWorker(handler, abortController.signal));
     }
 
-    const stop = async () => {
-      await this.stop();
-    };
-
-    return { stop };
+    return { stop: () => this.stop() };
   }
 
   public async stop(): Promise<void> {
@@ -65,6 +69,26 @@ export class WorkerPool<TPayload> {
     this.workerState = undefined;
   }
 
+  /**
+   * Listener exceptions must never leak into job bookkeeping (a throwing
+   * `jobCompleted` listener used to trigger a retry of a completed job), and
+   * EventEmitter throws on `error` with no listener, which used to kill the
+   * worker loop on the first transient DB error.
+   */
+  private emit(event: string, payload: unknown): void {
+    const { events } = this.options;
+    if (event === "error" && events.listenerCount("error") === 0) {
+      return;
+    }
+    try {
+      events.emit(event, payload);
+    } catch (error) {
+      if (event !== "error" && events.listenerCount("error") > 0) {
+        this.emit("error", { error });
+      }
+    }
+  }
+
   private async runWorker(
     handler: JobHandler<TPayload>,
     signal: AbortSignal,
@@ -72,73 +96,181 @@ export class WorkerPool<TPayload> {
     try {
       await this.options.ensureReady();
     } catch (error) {
-      this.options.events.emit("error", { error });
+      this.emit("error", { error });
       return;
     }
 
     while (!signal.aborted) {
+      let jobRow: JobRow<TPayload> | null;
       try {
-        const jobRow = await this.store.claimJob(this.options.queueName);
-        if (!jobRow) {
-          this.options.events.emit("idle", {
-            durationMs: this.options.pollIntervalMs,
-          });
-          await this.delay(this.options.pollIntervalMs, signal);
-          continue;
-        }
-
-        const job = this.store.mapRowToJob(jobRow);
-        this.options.events.emit("jobReserved", { job });
-        this.options.events.emit("jobStarted", { job });
-
-        const startedAt = performance.now();
-
-        try {
-          await handler(job);
-          await this.store.completeJob(jobRow.id);
-          const durationMs = performance.now() - startedAt;
-          const completedJob: Job<TPayload> = {
-            ...job,
-            status: "completed",
-            finishedAt: new Date(),
-            lastError: null,
-          };
-          this.options.events.emit("jobCompleted", {
-            job: completedJob,
-            durationMs,
-          });
-        } catch (error) {
-          const attempts = jobRow.attempts;
-          const serializedError = this.options.serializeError(error);
-          const willRetry = attempts < jobRow.max_attempts;
-
-          if (willRetry) {
-            const delayMs = Math.max(0, this.options.retryBackoff(attempts));
-            await this.store.scheduleRetry(jobRow.id, delayMs, serializedError);
-          } else {
-            await this.store.failJob(jobRow.id, serializedError);
-          }
-
-          const failedJob: Job<TPayload> = {
-            ...job,
-            status: willRetry ? "queued" : "failed",
-            lastError: serializedError,
-          };
-          this.options.events.emit("jobFailed", {
-            job: failedJob,
-            error,
-            willRetry,
-          });
-        }
+        jobRow = await this.store.claimJob(
+          this.options.queueName,
+          this.options.leaseMs,
+        );
       } catch (error) {
-        this.options.events.emit("error", { error });
+        this.emit("error", { error });
+        await this.delay(this.options.pollIntervalMs, signal);
+        continue;
+      }
+
+      if (!jobRow) {
+        this.emit("idle", { durationMs: this.options.pollIntervalMs });
+        await this.delay(this.options.pollIntervalMs, signal);
+        continue;
+      }
+
+      try {
+        await this.processJob(jobRow, handler, signal);
+      } catch (error) {
+        // Bookkeeping failed (e.g. DB down). The lease will expire and the job
+        // will be re-claimed, so delivery stays at-least-once.
+        this.emit("error", { error });
         await this.delay(this.options.pollIntervalMs, signal);
       }
     }
   }
 
+  private async processJob(
+    jobRow: JobRow<TPayload>,
+    handler: JobHandler<TPayload>,
+    workerSignal: AbortSignal,
+  ): Promise<void> {
+    const lease: JobLease = { id: jobRow.id, attempt: jobRow.attempts };
+    const rawJob = this.store.mapRowToJob(jobRow);
+
+    // Re-claimed after a crash but already out of attempts: don't run again.
+    if (jobRow.attempts > jobRow.max_attempts) {
+      const error = new StalledJobError(
+        `Job ${jobRow.id} stalled (lease expired) after exhausting ${jobRow.max_attempts} attempts.`,
+      );
+      const lastError = this.options.serializeError(error);
+      if (await this.store.failJob(lease, lastError)) {
+        this.emit("jobFailed", {
+          job: { ...rawJob, status: "failed", lastError },
+          error,
+          willRetry: false,
+        });
+      }
+      return;
+    }
+
+    let job: Job<TPayload>;
+    try {
+      job = this.options.decodePayload
+        ? {
+            ...rawJob,
+            payload: await this.options.decodePayload(rawJob.payload),
+          }
+        : rawJob;
+    } catch (error) {
+      // A payload that doesn't match the schema will never succeed: fail fast.
+      const lastError = this.options.serializeError(error);
+      if (await this.store.failJob(lease, lastError)) {
+        this.emit("jobFailed", {
+          job: { ...rawJob, status: "failed", lastError },
+          error,
+          willRetry: false,
+        });
+      }
+      return;
+    }
+
+    this.emit("jobReserved", { job });
+    this.emit("jobStarted", { job });
+
+    const jobAbort = new AbortController();
+    const onWorkerAbort = () => jobAbort.abort(workerSignal.reason);
+    workerSignal.addEventListener("abort", onWorkerAbort, { once: true });
+    const heartbeat = this.startHeartbeat(lease, jobAbort);
+    const startedAt = performance.now();
+
+    let handlerError: { error: unknown } | undefined;
+    try {
+      await handler(job, { signal: jobAbort.signal });
+    } catch (error) {
+      handlerError = { error };
+    } finally {
+      clearInterval(heartbeat);
+      workerSignal.removeEventListener("abort", onWorkerAbort);
+    }
+
+    if (!handlerError) {
+      if (await this.store.completeJob(lease)) {
+        this.emit("jobCompleted", {
+          job: {
+            ...job,
+            status: "completed",
+            finishedAt: new Date(),
+            lastError: null,
+          },
+          durationMs: performance.now() - startedAt,
+        });
+      } else {
+        this.emitLeaseLost(lease);
+      }
+      return;
+    }
+
+    const { error } = handlerError;
+    const serializedError = this.options.serializeError(error);
+    const willRetry = jobRow.attempts < jobRow.max_attempts;
+    const persisted = willRetry
+      ? await this.store.scheduleRetry(
+          lease,
+          Math.max(0, this.options.retryBackoff(jobRow.attempts)),
+          serializedError,
+        )
+      : await this.store.failJob(lease, serializedError);
+
+    if (!persisted) {
+      this.emitLeaseLost(lease);
+      return;
+    }
+
+    this.emit("jobFailed", {
+      job: {
+        ...job,
+        status: willRetry ? "queued" : "failed",
+        lastError: serializedError,
+      },
+      error,
+      willRetry,
+    });
+  }
+
+  private startHeartbeat(
+    lease: JobLease,
+    jobAbort: AbortController,
+  ): NodeJS.Timeout {
+    const interval = setInterval(
+      () => {
+        this.store.extendLease(lease, this.options.leaseMs).then(
+          (held) => {
+            if (!held) {
+              jobAbort.abort(
+                new StalledJobError(`Lease lost for job ${lease.id}`),
+              );
+            }
+          },
+          (error: unknown) => this.emit("error", { error }),
+        );
+      },
+      Math.max(10, Math.floor(this.options.leaseMs / 3)),
+    );
+    interval.unref();
+    return interval;
+  }
+
+  private emitLeaseLost(lease: JobLease): void {
+    this.emit("error", {
+      error: new StalledJobError(
+        `Lease lost for job ${lease.id} (attempt ${lease.attempt}); result discarded, another worker owns it.`,
+      ),
+    });
+  }
+
   private async delay(ms: number, signal: AbortSignal): Promise<void> {
-    if (ms <= 0) {
+    if (ms <= 0 || signal.aborted) {
       return;
     }
 

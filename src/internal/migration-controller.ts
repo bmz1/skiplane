@@ -47,13 +47,12 @@ export class MigrationController {
       return;
     }
 
-    if (!allowAuto && !force) {
-      throw new Error(
-        "Migrations have not been run. Call runMigrations() before using the queue or enable autoMigrate.",
-      );
-    }
+    // With autoMigrate disabled, migrations are typically run by a separate
+    // deploy step/process, so check the database instead of local state.
+    const run =
+      !allowAuto && !force ? this.verifyApplied() : this.applyMigrations();
 
-    this.migrationsPromise = this.applyMigrations()
+    this.migrationsPromise = run
       .then(() => {
         this.migrationsComplete = true;
       })
@@ -62,6 +61,26 @@ export class MigrationController {
       });
 
     await this.migrationsPromise;
+  }
+
+  private async verifyApplied(): Promise<void> {
+    const latest = Math.max(...this.buildMigrations().map((m) => m.id));
+    const exists = await this.pool.query<{ exists: boolean }>(
+      "SELECT to_regclass($1) IS NOT NULL AS exists",
+      [this.quotedMigrationsTable],
+    );
+    const applied = exists.rows[0]?.exists
+      ? ((
+          await this.pool.query<{ max: number | null }>(
+            `SELECT MAX(id) AS max FROM ${this.quotedMigrationsTable}`,
+          )
+        ).rows[0]?.max ?? null)
+      : null;
+    if (applied === null || applied < latest) {
+      throw new Error(
+        "Migrations have not been run. Call runMigrations() before using the queue or enable autoMigrate.",
+      );
+    }
   }
 
   private async applyMigrations(): Promise<void> {
@@ -135,6 +154,14 @@ export class MigrationController {
           )`,
           `CREATE INDEX IF NOT EXISTS ${this.store.quotedJobsIndexName}
             ON ${this.store.quotedTableName} (queue_name, status, available_at)`,
+        ],
+      },
+      {
+        id: 2,
+        name: "add_job_lease",
+        statements: [
+          `ALTER TABLE ${this.store.quotedTableName}
+            ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ`,
         ],
       },
     ];

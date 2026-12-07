@@ -1,7 +1,7 @@
 import type { Pool } from "pg";
 
+import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
 import { quoteIdentifier } from "./sql.js";
-import type { Job, JobStatus, QueueMetrics } from "../types.js";
 
 interface PgStoreOptions {
   tableName: string;
@@ -21,6 +21,17 @@ interface JobRow<TPayload> {
   started_at: Date | null;
   finished_at: Date | null;
   last_error: string | null;
+  locked_until?: Date | null;
+}
+
+/**
+ * A claimed job is identified by (id, attempts). `attempts` acts as a fencing
+ * token: if the lease expires and another worker re-claims the row, attempts
+ * is incremented and every write from the stale worker becomes a no-op.
+ */
+export interface JobLease {
+  id: string;
+  attempt: number;
 }
 
 export class PgQueueStore<TPayload> {
@@ -56,12 +67,13 @@ export class PgQueueStore<TPayload> {
   }
 
   public async enqueue(
-    payload: TPayload,
+    payload: unknown,
     options: {
       id: string;
       queueName: string;
       availableAt: Date;
       maxAttempts: number;
+      client?: Queryable;
     },
   ): Promise<string> {
     const text = `
@@ -79,7 +91,7 @@ export class PgQueueStore<TPayload> {
       options.availableAt,
     ];
 
-    const result = await this.pool.query(text, values);
+    const result = await (options.client ?? this.pool).query(text, values);
     if (result.rowCount === 0) {
       throw new Error(`Job with id ${options.id} already exists.`);
     }
@@ -96,58 +108,88 @@ export class PgQueueStore<TPayload> {
     return row ? this.mapRowToJob(row) : null;
   }
 
-  public async claimJob(queueName: string): Promise<JobRow<TPayload> | null> {
+  /**
+   * Claims the next runnable job: either a queued job whose `available_at` has
+   * passed, or a `processing` job whose lease expired (its worker crashed or
+   * was partitioned away).
+   */
+  public async claimJob(
+    queueName: string,
+    leaseMs: number,
+  ): Promise<JobRow<TPayload> | null> {
     const result = await this.pool.query<JobRow<TPayload>>(
       `WITH job AS (
         SELECT id
         FROM ${this.quotedTable}
-        WHERE status = 'queued'
-          AND queue_name = $1
-          AND available_at <= NOW()
+        WHERE queue_name = $1
+          AND (
+            (status = 'queued' AND available_at <= NOW())
+            OR (status = 'processing' AND locked_until < NOW())
+          )
         ORDER BY available_at ASC, created_at ASC
         FOR UPDATE SKIP LOCKED
         LIMIT 1
       )
       UPDATE ${this.quotedTable} j
-      SET status = 'processing', attempts = j.attempts + 1, started_at = NOW(), updated_at = NOW()
+      SET status = 'processing',
+          attempts = j.attempts + 1,
+          started_at = NOW(),
+          updated_at = NOW(),
+          locked_until = NOW() + ($2 * INTERVAL '1 millisecond')
       FROM job
       WHERE j.id = job.id
       RETURNING j.*`,
-      [queueName],
+      [queueName, leaseMs],
     );
     return result.rows[0] ?? null;
   }
 
-  public async completeJob(id: string): Promise<void> {
-    await this.pool.query(
+  /** Returns false when the lease was lost (job re-claimed elsewhere). */
+  public async extendLease(lease: JobLease, leaseMs: number): Promise<boolean> {
+    const result = await this.pool.query(
       `UPDATE ${this.quotedTable}
-       SET status = 'completed', finished_at = NOW(), updated_at = NOW(), last_error = NULL
-       WHERE id = $1`,
-      [id],
+       SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
+       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
+      [lease.id, lease.attempt, leaseMs],
     );
+    return result.rowCount === 1;
+  }
+
+  public async completeJob(lease: JobLease): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.quotedTable}
+       SET status = 'completed', finished_at = NOW(), updated_at = NOW(),
+           last_error = NULL, locked_until = NULL
+       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
+      [lease.id, lease.attempt],
+    );
+    return result.rowCount === 1;
   }
 
   public async scheduleRetry(
-    id: string,
+    lease: JobLease,
     delayMs: number,
     lastError: string,
-  ): Promise<void> {
-    await this.pool.query(
+  ): Promise<boolean> {
+    const result = await this.pool.query(
       `UPDATE ${this.quotedTable}
-       SET status = 'queued', available_at = NOW() + ($2 * INTERVAL '1 millisecond'),
-           updated_at = NOW(), last_error = $3
-       WHERE id = $1`,
-      [id, delayMs, lastError],
+       SET status = 'queued', available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+           updated_at = NOW(), last_error = $4, locked_until = NULL
+       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
+      [lease.id, lease.attempt, delayMs, lastError],
     );
+    return result.rowCount === 1;
   }
 
-  public async failJob(id: string, lastError: string): Promise<void> {
-    await this.pool.query(
+  public async failJob(lease: JobLease, lastError: string): Promise<boolean> {
+    const result = await this.pool.query(
       `UPDATE ${this.quotedTable}
-       SET status = 'failed', finished_at = NOW(), updated_at = NOW(), last_error = $2
-       WHERE id = $1`,
-      [id, lastError],
+       SET status = 'failed', finished_at = NOW(), updated_at = NOW(),
+           last_error = $3, locked_until = NULL
+       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
+      [lease.id, lease.attempt, lastError],
     );
+    return result.rowCount === 1;
   }
 
   public async getMetrics(queueName: string): Promise<QueueMetrics> {

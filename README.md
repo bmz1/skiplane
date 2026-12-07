@@ -24,7 +24,7 @@ across many workers.
 npm install skiplane
 ```
 
-Skiplane targets Node.js `>= 18.17` and compiles to pure ESM. If you are using
+Skiplane targets Node.js `>= 22.12` and compiles to pure ESM. If you are using
 CommonJS you will need to load it via dynamic `import()`.
 
 ## Quick start
@@ -64,10 +64,28 @@ wires everything together, including event listeners and metrics.
 | `queueName`          | `string`            | `default`           | Logical queue label; can be overridden per job. |
 | `pollIntervalMs`     | `number`            | `200`               | Worker idle wait when no jobs are ready. |
 | `defaultMaxAttempts` | `number`            | `5`                 | Floor of `1`. |
-| `retryBackoff`       | `(attempt) => ms`   | exponential (1s cap) | Attempt starts at `1`. Return delay in milliseconds. |
+| `retryBackoff`       | `(attempt) => ms`   | exponential, 1s base, 60s cap | Attempt starts at `1`. Return delay in milliseconds. |
 | `concurrency`        | `number`            | `1`                 | Global default worker count. |
 | `autoMigrate`        | `boolean`           | `true`              | Disable to require `runMigrations()` manually. |
 | `migrationsTableName`| `string`            | `${tableName}_migrations` | Records applied migrations. |
+| `leaseMs`            | `number`            | `30000`             | Visibility timeout. Running jobs heartbeat every `leaseMs/3`; a job whose worker died is re-claimed after the lease expires. |
+| `schema`             | Standard Schema     | `undefined`         | Validates on `enqueue`, decodes before the handler. Zod, Valibot, ArkType, Effect (`Schema.toStandardSchemaV1`). |
+
+### Typed payloads with a schema
+
+```ts
+import { Schema } from "effect"; // or zod / valibot / arktype
+
+const Reminder = Schema.Struct({ userId: Schema.String, at: Schema.DateFromString });
+
+const queue = new JobQueue({ schema: Schema.toStandardSchemaV1(Reminder) });
+await queue.enqueue({ userId: "u1", at: "2026-12-24T18:00:00Z" }); // validated input
+queue.start(async (job) => job.payload.at.getTime());              // decoded: Date
+```
+
+Payloads that fail validation are rejected at `enqueue` with
+`PayloadValidationError`. A stored payload that no longer decodes (e.g. after a
+schema change) fails the job permanently instead of burning retries.
 
 ### Enqueue options
 
@@ -82,6 +100,26 @@ await queue.enqueue(payload, {
 
 Jobs scheduled in the future stay hidden until `runAt` is reached.
 
+### Transactional enqueue (outbox)
+
+Pass your own client to enqueue inside your transaction; the job becomes
+visible only if the transaction commits.
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  await client.query("INSERT INTO orders ...");
+  await queue.enqueue({ orderId }, { client });
+  await client.query("COMMIT");
+} catch (e) {
+  await client.query("ROLLBACK");
+  throw e;
+} finally {
+  client.release();
+}
+```
+
 ### Worker control
 
 ```ts
@@ -95,8 +133,26 @@ const controller = queue.start(handler, {
 await controller.stop(); // Graceful shutdown
 ```
 
-All workers share a single `WorkerPool` per queue instance. Stopping waits for
-in-flight jobs to finish before returning.
+All workers share a single `WorkerPool` per queue instance. Stopping aborts the
+handler's `signal` and waits for in-flight jobs to finish before returning.
+
+```ts
+queue.start(async (job, { signal }) => {
+  await fetch(url, { signal }); // aborted on stop() or if the lease is lost
+});
+```
+
+The queue is `AsyncDisposable`: `await using queue = new JobQueue(...)`.
+
+### Delivery guarantees
+
+Delivery is **at-least-once**. Each claim takes a lease (`leaseMs`) that the
+worker renews while the handler runs. If a worker crashes, the job is re-claimed
+once its lease expires. `attempts` acts as a fencing token, so a worker that
+lost its lease cannot overwrite the new owner's result; its `signal` is aborted
+and a `StalledJobError` is emitted on `error`. A re-claimed job that is already
+out of attempts is marked `failed` without running again. Handlers should be
+idempotent.
 
 ## Observability
 
@@ -111,16 +167,22 @@ Skiplane emits events via Node's `EventEmitter`. Subscribe with `queue.on()`.
 | `idle`          | `{ durationMs }`                                       | Detect empty queues or adjust polling. |
 | `error`         | `{ error }`                                            | Surface unexpected worker errors. |
 
+Listener exceptions never affect job state. Errors thrown by listeners are
+forwarded to `error` listeners. With no `error` listener, worker errors are
+dropped and the worker keeps polling.
+
 Metrics are available via `queue.getMetrics(queueName?)`, returning counts by
 status and the oldest queued job timestamp.
 
 ## Migrations
 
 - **Automatic**: default behavior. The first queue interaction runs migrations
-  (schema creation, index management) guarded by advisory locks.
+  (schema creation, index management), each in a transaction serialized by an
+  exclusive lock on the migrations table.
 - **Manual**: set `autoMigrate: false` and invoke `await queue.runMigrations()`
-  during deploys or inside your migration tooling. All other operations will
-  throw until migrations run.
+  during deploys or inside your migration tooling (it can be a different
+  process). Other operations check the migrations table and throw until
+  every migration has been applied.
 
 The migration controller records applied steps in
 `<tableName>_migrations`, making each deployment idempotent.
