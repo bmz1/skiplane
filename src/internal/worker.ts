@@ -1,0 +1,404 @@
+import { performance } from "node:perf_hooks";
+
+import { isJobResult } from "../define-job.js";
+import type { AnyJobDefinition } from "../define-job.js";
+import {
+  JobFailedError,
+  JobTimeoutError,
+  LeaseLostError,
+  StalledJobError,
+} from "../errors.js";
+import type { Backoff, Job } from "../types.js";
+import type { SafeEmitter } from "./emitter.js";
+import type { Notifier } from "./notifier.js";
+import { type JobRow, type Lease, PgQueueStore } from "./pg-store.js";
+import { serializeError } from "./sql.js";
+import { validatePayload } from "./standard-schema.js";
+import { Wakeup } from "./wakeup.js";
+
+export interface WorkerEvents {
+  jobStarted: { job: Job };
+  jobCompleted: { job: Job; durationMs: number };
+  jobFailed: { job: Job; error: unknown; willRetry: boolean };
+  jobRetried: { job: Job; delayMs: number; reason: string | null };
+  jobStalled: { job: Job; willRetry: boolean };
+  error: { error: unknown };
+}
+
+export interface WorkerConfig {
+  store: PgQueueStore;
+  definitions: ReadonlyMap<string, AnyJobDefinition>;
+  kinds: readonly string[];
+  concurrency: number;
+  pollIntervalMs: number;
+  leaseMs: number;
+  defaultBackoff: Backoff;
+  ensureReady: () => Promise<void>;
+  events: SafeEmitter<WorkerEvents>;
+  notifier?: Notifier;
+}
+
+interface RunningJob {
+  lease: Lease;
+  abort: AbortController;
+  promise: Promise<void>;
+}
+
+type Outcome =
+  | { type: "returned"; value: unknown }
+  | { type: "threw"; error: unknown };
+
+/**
+ * One poll loop feeding `concurrency` slots. Claims are batched (`LIMIT free
+ * slots`), leases for all running jobs are renewed in one statement, and the
+ * loop sleeps until a LISTEN notification, a freed slot, or the poll interval.
+ */
+export class Worker implements AsyncDisposable {
+  private readonly abort = new AbortController();
+  private readonly running = new Map<string, RunningJob>();
+  private readonly wakeup = new Wakeup();
+  private readonly kindSet: ReadonlySet<string>;
+  private readonly loopPromise: Promise<void>;
+  private heartbeat?: NodeJS.Timeout;
+  private unsubscribe?: () => void;
+  private lastReapAt = 0;
+
+  public constructor(private readonly config: WorkerConfig) {
+    this.kindSet = new Set(config.kinds);
+    this.loopPromise = this.loop();
+  }
+
+  public get activeJobs(): number {
+    return this.running.size;
+  }
+
+  /**
+   * Stops claiming, aborts every running handler's `signal`, and waits for
+   * them to settle. Handlers interrupted by shutdown are re-queued without
+   * consuming an attempt.
+   */
+  public async stop(): Promise<void> {
+    this.abort.abort();
+    await this.loopPromise;
+  }
+
+  public [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+
+  private get signal(): AbortSignal {
+    return this.abort.signal;
+  }
+
+  private async loop(): Promise<void> {
+    const { config } = this;
+
+    while (!this.signal.aborted) {
+      try {
+        await config.ensureReady();
+        break;
+      } catch (error) {
+        config.events.emit("error", { error });
+        await this.wakeup.wait(config.pollIntervalMs, this.signal);
+      }
+    }
+
+    this.unsubscribe = config.notifier?.subscribe(this.kindSet, () =>
+      this.wakeup.notify(),
+    );
+    this.heartbeat = setInterval(
+      () => void this.renewLeases(),
+      Math.max(10, Math.floor(config.leaseMs / 3)),
+    );
+    this.heartbeat.unref();
+
+    try {
+      while (!this.signal.aborted) {
+        try {
+          await this.reapIfDue();
+          const free = config.concurrency - this.running.size;
+          if (free <= 0) {
+            await this.wakeup.wait(config.pollIntervalMs, this.signal);
+            continue;
+          }
+          const rows = await config.store.claim(
+            config.kinds,
+            free,
+            config.leaseMs,
+          );
+          for (const row of rows) {
+            this.launch(row);
+          }
+          if (rows.length < free) {
+            await this.wakeup.wait(config.pollIntervalMs, this.signal);
+          }
+        } catch (error) {
+          config.events.emit("error", { error });
+          await this.wakeup.wait(config.pollIntervalMs, this.signal);
+        }
+      }
+    } finally {
+      this.unsubscribe?.();
+      for (const job of this.running.values()) {
+        job.abort.abort(this.signal.reason);
+      }
+      await Promise.allSettled(
+        [...this.running.values()].map((job) => job.promise),
+      );
+      clearInterval(this.heartbeat);
+    }
+  }
+
+  private async reapIfDue(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastReapAt < this.config.leaseMs / 2) {
+      return;
+    }
+    this.lastReapAt = now;
+    for (const row of await this.config.store.reapStalled()) {
+      const willRetry = row.status === "queued";
+      const job = PgQueueStore.toJob(row);
+      this.config.events.emit("jobStalled", { job, willRetry });
+      if (!willRetry) {
+        this.config.events.emit("jobFailed", {
+          job,
+          error: new StalledJobError(row.last_error ?? "Job stalled"),
+          willRetry: false,
+        });
+      }
+    }
+  }
+
+  private async renewLeases(): Promise<void> {
+    const snapshot = [...this.running.values()];
+    if (snapshot.length === 0) {
+      return;
+    }
+    try {
+      const held = await this.config.store.extendLeases(
+        snapshot.map((job) => job.lease),
+        this.config.leaseMs,
+      );
+      for (const job of snapshot) {
+        if (!held.has(job.lease.id)) {
+          job.abort.abort(
+            new LeaseLostError(`Lease lost for job ${job.lease.id}`),
+          );
+        }
+      }
+    } catch (error) {
+      this.config.events.emit("error", { error });
+    }
+  }
+
+  private launch(row: JobRow): void {
+    const entry = {
+      lease: { id: row.id, token: row.locked_by as string },
+      abort: new AbortController(),
+    } as RunningJob;
+    this.running.set(row.id, entry);
+    entry.promise = this.process(row, entry)
+      .catch((error: unknown) => {
+        // Persisting the outcome failed (e.g. DB down). The lease will expire
+        // and the reaper re-queues the job: delivery stays at-least-once.
+        this.config.events.emit("error", { error });
+      })
+      .finally(() => {
+        this.running.delete(row.id);
+        this.wakeup.notify();
+      });
+  }
+
+  private async process(row: JobRow, entry: RunningJob): Promise<void> {
+    const { events, store } = this.config;
+    const definition = this.config.definitions.get(row.kind);
+    const raw = PgQueueStore.toJob(row);
+    const { lease, abort } = entry;
+
+    if (!definition) {
+      // Unreachable: claims are filtered by registered kinds.
+      await store.reschedule(lease, {
+        delayMs: this.config.pollIntervalMs,
+        lastError: null,
+        countAttempt: false,
+      });
+      return;
+    }
+
+    let job: Job;
+    try {
+      job = definition.schema
+        ? {
+            ...raw,
+            payload: await validatePayload(definition.schema, raw.payload),
+          }
+        : raw;
+    } catch (error) {
+      // A payload that does not match the schema will never succeed.
+      await this.persistFailure(lease, raw, error);
+      return;
+    }
+
+    events.emit("jobStarted", { job });
+
+    const timeout =
+      definition.timeoutMs !== undefined
+        ? setTimeout(
+            () =>
+              abort.abort(
+                new JobTimeoutError(
+                  `Job ${row.id} timed out after ${definition.timeoutMs}ms`,
+                ),
+              ),
+            definition.timeoutMs,
+          )
+        : undefined;
+
+    const startedAt = performance.now();
+    let outcome: Outcome;
+    try {
+      outcome = {
+        type: "returned",
+        value: await definition.handler(job, { signal: abort.signal }),
+      };
+    } catch (error) {
+      outcome = { type: "threw", error };
+    } finally {
+      clearTimeout(timeout);
+    }
+    const durationMs = performance.now() - startedAt;
+    const abortReason: unknown = abort.signal.aborted
+      ? abort.signal.reason
+      : undefined;
+
+    if (outcome.type === "returned" && !isJobResult(outcome.value)) {
+      if (
+        !(await store.complete(lease, definition.removeOnComplete ?? false))
+      ) {
+        return this.leaseLost(lease);
+      }
+      events.emit("jobCompleted", {
+        job: {
+          ...job,
+          status: "completed",
+          finishedAt: new Date(),
+          lastError: null,
+        },
+        durationMs,
+      });
+      return;
+    }
+
+    if (outcome.type === "returned" && isJobResult(outcome.value)) {
+      const result = outcome.value;
+      if (result.type === "fail") {
+        return this.persistFailure(
+          lease,
+          job,
+          new JobFailedError(result.reason),
+        );
+      }
+      if (result.countAttempt && row.attempts >= row.max_attempts) {
+        return this.persistFailure(
+          lease,
+          job,
+          new JobFailedError(result.reason ?? "Retried after the last attempt"),
+        );
+      }
+      return this.persistRetry(lease, job, {
+        delayMs: result.delayMs,
+        reason: result.reason,
+        countAttempt: result.countAttempt,
+      });
+    }
+
+    const thrown = (outcome as { error: unknown }).error;
+
+    // Interrupted by stop(): hand the job back without consuming an attempt.
+    if (
+      this.signal.aborted &&
+      !(abortReason instanceof JobTimeoutError) &&
+      !(abortReason instanceof LeaseLostError)
+    ) {
+      return this.persistRetry(lease, job, {
+        delayMs: 0,
+        reason: "Interrupted by worker shutdown",
+        countAttempt: false,
+      });
+    }
+
+    const error =
+      abortReason instanceof JobTimeoutError ||
+      abortReason instanceof LeaseLostError
+        ? abortReason
+        : thrown;
+    const willRetry = row.attempts < row.max_attempts;
+    if (!willRetry) {
+      return this.persistFailure(lease, job, error);
+    }
+    const backoff = definition.backoff ?? this.config.defaultBackoff;
+    const lastError = serializeError(error);
+    const persisted = await store.reschedule(lease, {
+      delayMs: Math.max(0, backoff(row.attempts)),
+      lastError,
+      countAttempt: true,
+    });
+    if (!persisted) {
+      return this.leaseLost(lease);
+    }
+    events.emit("jobFailed", {
+      job: { ...job, status: "queued", lastError },
+      error,
+      willRetry: true,
+    });
+  }
+
+  private async persistRetry(
+    lease: Lease,
+    job: Job,
+    options: { delayMs: number; reason: string | null; countAttempt: boolean },
+  ): Promise<void> {
+    const persisted = await this.config.store.reschedule(lease, {
+      delayMs: options.delayMs,
+      lastError: options.reason,
+      countAttempt: options.countAttempt,
+    });
+    if (!persisted) {
+      return this.leaseLost(lease);
+    }
+    this.config.events.emit("jobRetried", {
+      job: {
+        ...job,
+        status: "queued",
+        attempts: options.countAttempt ? job.attempts : job.attempts - 1,
+        lastError: options.reason,
+      },
+      delayMs: options.delayMs,
+      reason: options.reason,
+    });
+  }
+
+  private async persistFailure(
+    lease: Lease,
+    job: Job,
+    error: unknown,
+  ): Promise<void> {
+    const lastError = serializeError(error);
+    if (!(await this.config.store.fail(lease, lastError))) {
+      return this.leaseLost(lease);
+    }
+    this.config.events.emit("jobFailed", {
+      job: { ...job, status: "failed", finishedAt: new Date(), lastError },
+      error,
+      willRetry: false,
+    });
+  }
+
+  private leaseLost(lease: Lease): void {
+    this.config.events.emit("error", {
+      error: new LeaseLostError(
+        `Lease lost for job ${lease.id}; its result was discarded because another worker owns it.`,
+      ),
+    });
+  }
+}

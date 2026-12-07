@@ -1,8 +1,9 @@
 # Basic example
 
-This example is intentionally small: it bootstraps a `JobQueue`, starts a
-worker, enqueues a single job, and waits for the job to finish. It mirrors the
-library defaults so you can see the happy path without configuration noise.
+Defines two job kinds (`greet` and `cleanup`) and registers them with one
+`Skiplane`. It enqueues a batch plus a deduplicated job, runs a worker until
+the queue is empty, then prints metrics and prunes finished jobs. The script
+exits on its own.
 
 ## Run
 
@@ -10,17 +11,12 @@ library defaults so you can see the happy path without configuration noise.
 # from the project root
 docker compose up -d db
 POSTGRES_URL="postgres://postgres:postgres@localhost:5432/skiplane" npm run example:basic
+docker compose down
 ```
 
 You will see:
 
-- Worker life-cycle events as the job transitions through reservation,
-  execution, and completion.
-- Structured logging that links the worker’s work to the job payload.
-
-Stop the worker with `Ctrl+C` once the script finishes and bring the database
-back down with:
-
-```bash
-docker compose down
-```
+- `greet` jobs completing, one randomly returning `retry()` (no attempt used)
+  and the empty name returning `fail()` (permanent).
+- The second `cleanup` enqueue deduplicated into the first.
+- Final status counts and the number of pruned rows.

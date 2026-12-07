@@ -1,14 +1,21 @@
 import type { ClientBase } from "pg";
 
-export type JobStatus = "queued" | "processing" | "completed" | "failed";
+export type JobStatus =
+  | "queued"
+  | "processing"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
-export interface Job<TPayload> {
+export interface Job<TPayload = unknown, TKind extends string = string> {
   id: string;
-  queue: string;
+  kind: TKind;
   payload: TPayload;
   status: JobStatus;
+  priority: number;
   attempts: number;
   maxAttempts: number;
+  dedupeKey: string | null;
   availableAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -19,38 +26,52 @@ export interface Job<TPayload> {
 
 export interface JobContext {
   /**
-   * Aborted when the worker is stopping or when this worker lost the job's
-   * lease (another worker may now own it). Long-running handlers should pass
-   * it to fetch/pg/etc. and bail out early.
+   * Aborted when the worker is stopping, the job's `timeoutMs` elapsed, or
+   * this worker lost the job's lease (another worker may now own it). The
+   * abort `reason` says which. Pass it to fetch/pg/etc. and bail out early.
    */
   signal: AbortSignal;
 }
 
-export type JobHandler<TPayload> = (
-  job: Job<TPayload>,
+declare const resultBrand: unique symbol;
+
+/** Reschedule the job. Does not count as a failed attempt unless asked. */
+export interface RetryResult {
+  readonly [resultBrand]: "retry";
+  readonly type: "retry";
+  readonly delayMs: number;
+  readonly reason: string | null;
+  readonly countAttempt: boolean;
+}
+
+/** Fail the job permanently, skipping any remaining attempts. */
+export interface FailResult {
+  readonly [resultBrand]: "fail";
+  readonly type: "fail";
+  readonly reason: string;
+}
+
+export type JobResult = RetryResult | FailResult;
+
+export type JobHandler<TPayload, TKind extends string = string> = (
+  job: Job<TPayload, TKind>,
   context: JobContext,
-) => Promise<void>;
+) => MaybePromise<JobResult | Completed>;
+
+// `void` (not `undefined`) so that `async () => {}` is a valid handler.
+// biome-ignore lint/suspicious/noConfusingVoidType: see above
+type Completed = undefined | void;
+type MaybePromise<T> = T | Promise<T>;
+
+export type Backoff = (attempt: number) => number;
 
 export interface QueueMetrics {
-  queueName: string;
+  kind: string | null;
   statusCounts: Record<JobStatus, number>;
+  /** `processing` jobs whose lease expired and that have not been reaped yet. */
+  stalled: number;
   oldestQueuedAt: Date | null;
 }
 
-export interface QueueEvents<TPayload> {
-  jobReserved: { job: Job<TPayload> };
-  jobStarted: { job: Job<TPayload> };
-  jobCompleted: { job: Job<TPayload>; durationMs: number };
-  jobFailed: { job: Job<TPayload>; error: unknown; willRetry: boolean };
-  idle: { durationMs: number };
-  error: { error: unknown };
-}
-
-export type QueueEventName<TPayload> = keyof QueueEvents<TPayload>;
-
-export type QueueEventListener<TPayload, K extends QueueEventName<TPayload>> = (
-  payload: QueueEvents<TPayload>[K],
-) => void;
-
-/** Anything with pg's `query` — a `Pool`, `PoolClient` or `Client`. */
+/** Anything with pg's `query`: a `Pool`, `PoolClient` or `Client`. */
 export type Queryable = Pick<ClientBase, "query">;

@@ -1,239 +1,369 @@
+import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 
 import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
-import { quoteIdentifier } from "./sql.js";
+import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 
-interface PgStoreOptions {
-  tableName: string;
-  defaultMaxAttempts: number;
-}
-
-interface JobRow<TPayload> {
+export interface JobRow {
   id: string;
-  queue_name: string;
-  payload: TPayload;
+  kind: string;
+  payload: unknown;
   status: JobStatus;
+  priority: number;
   attempts: number;
   max_attempts: number;
+  dedupe_key: string | null;
   available_at: Date;
   created_at: Date;
   updated_at: Date;
   started_at: Date | null;
   finished_at: Date | null;
   last_error: string | null;
-  locked_until?: Date | null;
+  locked_until: Date | null;
+  locked_by: string | null;
 }
 
 /**
- * A claimed job is identified by (id, attempts). `attempts` acts as a fencing
- * token: if the lease expires and another worker re-claims the row, attempts
- * is incremented and every write from the stale worker becomes a no-op.
+ * `token` is a fresh UUID written at claim time. Every write from a worker is
+ * conditioned on it, so a worker whose lease expired (and whose job was
+ * re-claimed) can never overwrite the new owner's state.
  */
-export interface JobLease {
+export interface Lease {
   id: string;
-  attempt: number;
+  token: string;
 }
 
-export class PgQueueStore<TPayload> {
-  private readonly table: string;
-  private readonly quotedTable: string;
-  private readonly jobsIndex: string;
-  private readonly quotedJobsIndex: string;
+export interface NewJob {
+  kind: string;
+  payload: unknown;
+  priority: number;
+  maxAttempts: number;
+  dedupeKey: string | null;
+  runAt: Date | null;
+  delayMs: number;
+}
+
+const ACTIVE = "status IN ('queued', 'processing')";
+const STALLED_ERROR =
+  "StalledJobError: lease expired before the job finished (worker crashed, stalled or lost its connection)";
+
+export class PgQueueStore {
+  public readonly table: string;
+  public readonly channel: string;
 
   public constructor(
     private readonly pool: Pool,
-    options: PgStoreOptions,
+    tableName: string,
   ) {
-    this.table = options.tableName;
-    this.quotedTable = quoteIdentifier(options.tableName);
-    this.jobsIndex = `${options.tableName}_queue_status_available_idx`;
-    this.quotedJobsIndex = quoteIdentifier(this.jobsIndex);
-  }
-
-  public get tableName(): string {
-    return this.table;
-  }
-
-  public get quotedTableName(): string {
-    return this.quotedTable;
-  }
-
-  public get jobsIndexName(): string {
-    return this.jobsIndex;
-  }
-
-  public get quotedJobsIndexName(): string {
-    return this.quotedJobsIndex;
-  }
-
-  public async enqueue(
-    payload: unknown,
-    options: {
-      id: string;
-      queueName: string;
-      availableAt: Date;
-      maxAttempts: number;
-      client?: Queryable;
-    },
-  ): Promise<string> {
-    const text = `
-      INSERT INTO ${this.quotedTable}
-        (id, queue_name, payload, status, attempts, max_attempts, available_at, created_at, updated_at)
-      VALUES ($1, $2, $3::jsonb, 'queued', 0, $4, $5, NOW(), NOW())
-      ON CONFLICT (id) DO NOTHING
-    `;
-
-    const values = [
-      options.id,
-      options.queueName,
-      JSON.stringify(payload),
-      options.maxAttempts,
-      options.availableAt,
-    ];
-
-    const result = await (options.client ?? this.pool).query(text, values);
-    if (result.rowCount === 0) {
-      throw new Error(`Job with id ${options.id} already exists.`);
-    }
-
-    return options.id;
-  }
-
-  public async getJob(id: string): Promise<Job<TPayload> | null> {
-    const result = await this.pool.query<JobRow<TPayload>>(
-      `SELECT * FROM ${this.quotedTable} WHERE id = $1`,
-      [id],
-    );
-    const row = result.rows[0];
-    return row ? this.mapRowToJob(row) : null;
+    this.table = quoteIdentifier(tableName);
+    this.channel = derivedIdentifier(tableName, "skiplane");
   }
 
   /**
-   * Claims the next runnable job: either a queued job whose `available_at` has
-   * passed, or a `processing` job whose lease expired (its worker crashed or
-   * was partitioned away).
+   * Inserts jobs and, for those runnable now, `pg_notify`s listening workers.
+   * On a transaction client the notification is delivered on COMMIT, and not
+   * at all on ROLLBACK. Returns the ids that were inserted; rows skipped by
+   * the dedupe index are absent.
    */
-  public async claimJob(
-    queueName: string,
-    leaseMs: number,
-  ): Promise<JobRow<TPayload> | null> {
-    const result = await this.pool.query<JobRow<TPayload>>(
-      `WITH job AS (
-        SELECT id
-        FROM ${this.quotedTable}
-        WHERE queue_name = $1
-          AND (
-            (status = 'queued' AND available_at <= NOW())
-            OR (status = 'processing' AND locked_until < NOW())
-          )
-        ORDER BY available_at ASC, created_at ASC
-        FOR UPDATE SKIP LOCKED
-        LIMIT 1
-      )
-      UPDATE ${this.quotedTable} j
-      SET status = 'processing',
-          attempts = j.attempts + 1,
-          started_at = NOW(),
-          updated_at = NOW(),
-          locked_until = NOW() + ($2 * INTERVAL '1 millisecond')
-      FROM job
-      WHERE j.id = job.id
-      RETURNING j.*`,
-      [queueName, leaseMs],
+  public async insert(
+    jobs: readonly NewJob[],
+    client: Queryable = this.pool,
+  ): Promise<{ ids: string[]; inserted: Set<string> }> {
+    const ids = jobs.map(() => randomUUID());
+    const result = await client.query<{ id: string }>(
+      `WITH input AS (
+         SELECT * FROM unnest(
+           $1::uuid[], $2::text[], $3::text[], $4::int[], $5::int[],
+           $6::text[], $7::timestamptz[], $8::bigint[]
+         ) AS i(id, kind, payload, priority, max_attempts, dedupe_key, run_at, delay_ms)
+       ), ins AS (
+         INSERT INTO ${this.table}
+           (id, kind, payload, status, priority, attempts, max_attempts,
+            dedupe_key, available_at, created_at, updated_at)
+         SELECT id, kind, payload::jsonb, 'queued', priority, 0, max_attempts, dedupe_key,
+                COALESCE(run_at, NOW() + delay_ms * INTERVAL '1 millisecond'), NOW(), NOW()
+         FROM input
+         ON CONFLICT DO NOTHING
+         RETURNING id, kind, available_at
+       )
+       SELECT ins.id,
+              CASE WHEN ins.available_at <= NOW() THEN pg_notify($9, ins.kind) END AS notified
+       FROM ins`,
+      [
+        ids,
+        jobs.map((j) => j.kind),
+        jobs.map((j) => JSON.stringify(j.payload ?? null)),
+        jobs.map((j) => j.priority),
+        jobs.map((j) => j.maxAttempts),
+        jobs.map((j) => j.dedupeKey),
+        jobs.map((j) => j.runAt),
+        jobs.map((j) => j.delayMs),
+        this.channel,
+      ],
+    );
+    return { ids, inserted: new Set(result.rows.map((r) => r.id)) };
+  }
+
+  public async findActiveByDedupeKey(
+    kind: string,
+    dedupeKey: string,
+    client: Queryable = this.pool,
+  ): Promise<string | null> {
+    const result = await client.query<{ id: string }>(
+      `SELECT id FROM ${this.table} WHERE kind = $1 AND dedupe_key = $2 AND ${ACTIVE}`,
+      [kind, dedupeKey],
+    );
+    return result.rows[0]?.id ?? null;
+  }
+
+  public async getJob(id: string): Promise<JobRow | null> {
+    const result = await this.pool.query<JobRow>(
+      `SELECT * FROM ${this.table} WHERE id = $1`,
+      [id],
     );
     return result.rows[0] ?? null;
   }
 
-  /** Returns false when the lease was lost (job re-claimed elsewhere). */
-  public async extendLease(lease: JobLease, leaseMs: number): Promise<boolean> {
-    const result = await this.pool.query(
-      `UPDATE ${this.quotedTable}
+  /** Claims up to `limit` runnable jobs of the given kinds in priority order. */
+  public async claim(
+    kinds: readonly string[],
+    limit: number,
+    leaseMs: number,
+  ): Promise<JobRow[]> {
+    const result = await this.pool.query<JobRow>(
+      `WITH next AS (
+         SELECT id FROM ${this.table}
+         WHERE status = 'queued' AND kind = ANY($1::text[]) AND available_at <= NOW()
+         ORDER BY priority DESC, available_at, created_at
+         FOR UPDATE SKIP LOCKED
+         LIMIT $2
+       )
+       UPDATE ${this.table} j
+       SET status = 'processing',
+           attempts = j.attempts + 1,
+           locked_by = gen_random_uuid(),
+           locked_until = NOW() + ($3 * INTERVAL '1 millisecond'),
+           started_at = NOW(),
+           updated_at = NOW()
+       FROM next
+       WHERE j.id = next.id
+       RETURNING j.*`,
+      [kinds, limit, leaseMs],
+    );
+    // UPDATE ... RETURNING does not preserve the CTE's order.
+    return result.rows.sort(
+      (a, b) =>
+        b.priority - a.priority ||
+        a.available_at.getTime() - b.available_at.getTime() ||
+        a.created_at.getTime() - b.created_at.getTime(),
+    );
+  }
+
+  /**
+   * Requeues (or fails, if out of attempts) jobs whose lease expired.
+   * Runs from every worker; SKIP LOCKED keeps concurrent reapers cheap.
+   */
+  public async reapStalled(limit = 100): Promise<JobRow[]> {
+    const result = await this.pool.query<JobRow>(
+      `UPDATE ${this.table} j
+       SET status = CASE WHEN j.attempts >= j.max_attempts THEN 'failed' ELSE 'queued' END,
+           finished_at = CASE WHEN j.attempts >= j.max_attempts THEN NOW() END,
+           available_at = NOW(),
+           locked_by = NULL,
+           locked_until = NULL,
+           updated_at = NOW(),
+           last_error = $2
+       WHERE j.id IN (
+         SELECT id FROM ${this.table}
+         WHERE status = 'processing' AND locked_until < NOW()
+         FOR UPDATE SKIP LOCKED
+         LIMIT $1
+       )
+       RETURNING j.*`,
+      [limit, STALLED_ERROR],
+    );
+    return result.rows;
+  }
+
+  /** Extends every lease still held; returns the ids that are still ours. */
+  public async extendLeases(
+    leases: readonly Lease[],
+    leaseMs: number,
+  ): Promise<Set<string>> {
+    const result = await this.pool.query<{ id: string }>(
+      `UPDATE ${this.table} j
        SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
-       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
-      [lease.id, lease.attempt, leaseMs],
+       FROM unnest($1::uuid[], $2::uuid[]) AS l(id, token)
+       WHERE j.id = l.id AND j.locked_by = l.token AND j.status = 'processing'
+       RETURNING j.id`,
+      [leases.map((l) => l.id), leases.map((l) => l.token), leaseMs],
     );
+    return new Set(result.rows.map((r) => r.id));
+  }
+
+  public async complete(lease: Lease, remove: boolean): Promise<boolean> {
+    const result = remove
+      ? await this.pool.query(
+          `DELETE FROM ${this.table} WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
+          [lease.id, lease.token],
+        )
+      : await this.pool.query(
+          `UPDATE ${this.table}
+           SET status = 'completed', finished_at = NOW(), updated_at = NOW(),
+               last_error = NULL, locked_by = NULL, locked_until = NULL
+           WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
+          [lease.id, lease.token],
+        );
     return result.rowCount === 1;
   }
 
-  public async completeJob(lease: JobLease): Promise<boolean> {
-    const result = await this.pool.query(
-      `UPDATE ${this.quotedTable}
-       SET status = 'completed', finished_at = NOW(), updated_at = NOW(),
-           last_error = NULL, locked_until = NULL
-       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
-      [lease.id, lease.attempt],
-    );
-    return result.rowCount === 1;
-  }
-
-  public async scheduleRetry(
-    lease: JobLease,
-    delayMs: number,
-    lastError: string,
+  public async reschedule(
+    lease: Lease,
+    options: {
+      delayMs: number;
+      lastError: string | null;
+      countAttempt: boolean;
+    },
   ): Promise<boolean> {
     const result = await this.pool.query(
-      `UPDATE ${this.quotedTable}
-       SET status = 'queued', available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
-           updated_at = NOW(), last_error = $4, locked_until = NULL
-       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
-      [lease.id, lease.attempt, delayMs, lastError],
+      `UPDATE ${this.table}
+       SET status = 'queued',
+           attempts = attempts - CASE WHEN $4 THEN 0 ELSE 1 END,
+           available_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+           updated_at = NOW(), last_error = $5, locked_by = NULL, locked_until = NULL
+       WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
+      [
+        lease.id,
+        lease.token,
+        Math.round(options.delayMs),
+        options.countAttempt,
+        options.lastError,
+      ],
     );
     return result.rowCount === 1;
   }
 
-  public async failJob(lease: JobLease, lastError: string): Promise<boolean> {
+  public async fail(lease: Lease, lastError: string): Promise<boolean> {
     const result = await this.pool.query(
-      `UPDATE ${this.quotedTable}
+      `UPDATE ${this.table}
        SET status = 'failed', finished_at = NOW(), updated_at = NOW(),
-           last_error = $3, locked_until = NULL
-       WHERE id = $1 AND attempts = $2 AND status = 'processing'`,
-      [lease.id, lease.attempt, lastError],
+           last_error = $3, locked_by = NULL, locked_until = NULL
+       WHERE id = $1 AND locked_by = $2 AND status = 'processing'`,
+      [lease.id, lease.token, lastError],
     );
     return result.rowCount === 1;
   }
 
-  public async getMetrics(queueName: string): Promise<QueueMetrics> {
-    const statusCounts: Record<JobStatus, number> = {
-      queued: 0,
-      processing: 0,
-      completed: 0,
-      failed: 0,
-    };
-
-    const counts = await this.pool.query<{ status: JobStatus; count: string }>(
-      `SELECT status, COUNT(*)::text as count
-       FROM ${this.quotedTable}
-       WHERE queue_name = $1
-       GROUP BY status`,
-      [queueName],
+  public async cancel(id: string): Promise<boolean> {
+    const result = await this.pool.query(
+      `UPDATE ${this.table}
+       SET status = 'cancelled', finished_at = NOW(), updated_at = NOW()
+       WHERE id = $1 AND status = 'queued'`,
+      [id],
     );
+    return result.rowCount === 1;
+  }
 
-    for (const row of counts.rows) {
-      statusCounts[row.status] = Number.parseInt(row.count, 10);
+  /** Re-queues a failed or cancelled job with a fresh set of attempts. */
+  public async requeue(
+    id: string,
+    runAt: Date | null,
+    delayMs: number,
+  ): Promise<boolean> {
+    const result = await this.pool.query(
+      `WITH upd AS (
+         UPDATE ${this.table}
+         SET status = 'queued', attempts = 0, finished_at = NULL, updated_at = NOW(),
+             available_at = COALESCE($2::timestamptz, NOW() + ($3 * INTERVAL '1 millisecond'))
+         WHERE id = $1 AND status IN ('failed', 'cancelled')
+         RETURNING kind, available_at
+       )
+       SELECT CASE WHEN available_at <= NOW() THEN pg_notify($4, kind) END AS notified FROM upd`,
+      [id, runAt, delayMs, this.channel],
+    );
+    return result.rowCount === 1;
+  }
+
+  /** Deletes finished jobs in batches; returns how many were removed. */
+  public async prune(options: {
+    olderThanMs: number;
+    statuses: readonly JobStatus[];
+    kind: string | null;
+    batchSize: number;
+  }): Promise<number> {
+    let total = 0;
+    for (;;) {
+      const result = await this.pool.query(
+        `DELETE FROM ${this.table}
+         WHERE id IN (
+           SELECT id FROM ${this.table}
+           WHERE status = ANY($1::text[])
+             AND finished_at < NOW() - ($2 * INTERVAL '1 millisecond')
+             AND ($3::text IS NULL OR kind = $3)
+           LIMIT $4
+         )`,
+        [
+          options.statuses,
+          options.olderThanMs,
+          options.kind,
+          options.batchSize,
+        ],
+      );
+      const deleted = result.rowCount ?? 0;
+      total += deleted;
+      if (deleted < options.batchSize) {
+        return total;
+      }
     }
+  }
 
-    const oldest = await this.pool.query<{ oldest: Date }>(
-      `SELECT MIN(available_at) as oldest
-       FROM ${this.quotedTable}
-       WHERE queue_name = $1 AND status = 'queued'`,
-      [queueName],
+  public async metrics(kind: string | null): Promise<QueueMetrics> {
+    const result = await this.pool.query<{
+      queued: number;
+      processing: number;
+      completed: number;
+      failed: number;
+      cancelled: number;
+      stalled: number;
+      oldest_queued_at: Date | null;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE status = 'queued')::int AS queued,
+         COUNT(*) FILTER (WHERE status = 'processing')::int AS processing,
+         COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed,
+         COUNT(*) FILTER (WHERE status = 'cancelled')::int AS cancelled,
+         COUNT(*) FILTER (WHERE status = 'processing' AND locked_until < NOW())::int AS stalled,
+         MIN(available_at) FILTER (WHERE status = 'queued') AS oldest_queued_at
+       FROM ${this.table}
+       WHERE ($1::text IS NULL OR kind = $1)`,
+      [kind],
     );
-
+    const row = result.rows[0];
     return {
-      queueName,
-      statusCounts,
-      oldestQueuedAt: oldest.rows[0]?.oldest ?? null,
+      kind,
+      statusCounts: {
+        queued: row?.queued ?? 0,
+        processing: row?.processing ?? 0,
+        completed: row?.completed ?? 0,
+        failed: row?.failed ?? 0,
+        cancelled: row?.cancelled ?? 0,
+      },
+      stalled: row?.stalled ?? 0,
+      oldestQueuedAt: row?.oldest_queued_at ?? null,
     };
   }
 
-  public mapRowToJob(row: JobRow<TPayload>): Job<TPayload> {
+  public static toJob(row: JobRow): Job {
     return {
       id: row.id,
-      queue: row.queue_name,
+      kind: row.kind,
       payload: row.payload,
       status: row.status,
+      priority: row.priority,
       attempts: row.attempts,
       maxAttempts: row.max_attempts,
+      dedupeKey: row.dedupe_key,
       availableAt: row.available_at,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
@@ -243,5 +373,3 @@ export class PgQueueStore<TPayload> {
     };
   }
 }
-
-export type { JobRow };

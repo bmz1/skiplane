@@ -1,22 +1,21 @@
 # Skiplane
 
-Skiplane is a lightweight, production-grade job queue for Node.js that is backed
-by PostgreSQL and relies on `FOR UPDATE SKIP LOCKED` to coordinate work safely
-across many workers.
+A small, typed job queue for Node.js backed by PostgreSQL. Workers claim jobs
+with `FOR UPDATE SKIP LOCKED`, wake up instantly through `LISTEN/NOTIFY`, and
+recover from crashed workers with leases. There are no extra services to run:
+point it at a database you already have.
 
-## Why Skiplane?
-
-- **PostgreSQL-first**: no extra services to operate—just point at an existing
-  database.
-- **Deterministic concurrency**: workers reserve jobs with `SKIP LOCKED`, so
-  throughput scales linearly without double-processing.
-- **Predictable retries**: configure attempt caps and exponential backoff
-  (customizable per queue) without sprinkling retry logic throughout handlers.
-- **Observability hooks**: subscribe to lifecycle events (`jobReserved`,
-  `jobCompleted`, `jobFailed`, etc.) to drive metrics, logging, and alerts.
-- **Auto or manual migrations**: ship with zero-downtime migrations that can run
-  automatically or be controlled explicitly in strict environments.
-- **Modern toolchain**: TypeScript, ESM-only.
+- **Typed job registry**: `defineJob` once; `enqueue` checks the payload for that
+  kind at compile time, and the handler gets the decoded type.
+- **Any schema library** via [Standard Schema](https://standardschema.dev): Zod,
+  Valibot, ArkType, Effect Schema. Optional, and adds no dependency.
+- **Explicit outcomes**: return `retry()` (doesn't use an attempt) or `fail()`
+  (permanent); thrown errors back off and retry.
+- **At-least-once delivery** with heartbeated leases, a stalled-job reaper and
+  fenced writes.
+- **Production knobs**: priorities, dedupe keys, batch enqueue, delays on the DB
+  clock, per-kind timeouts, transactional enqueue (outbox), cancel/retry/prune
+  and metrics.
 
 ## Installation
 
@@ -24,227 +23,212 @@ across many workers.
 npm install skiplane
 ```
 
-Skiplane targets Node.js `>= 22.12` and compiles to pure ESM. If you are using
-CommonJS you will need to load it via dynamic `import()`.
+Requires Node.js `>= 22.12` and PostgreSQL `>= 13`. ESM only.
 
 ## Quick start
 
 ```ts
-import { JobQueue } from "skiplane";
+import { defineJob, type Job, retry, Skiplane } from "skiplane";
+import * as z from "zod";
 
-const queue = new JobQueue({
-  connectionString: process.env.POSTGRES_URL,
-  queueName: "email",
-  defaultMaxAttempts: 5,
-  retryBackoff: (attempt) => Math.min(30_000, 2 ** (attempt - 1) * 500)
+const sendEmail = defineJob("email.send", {
+  schema: z.object({ to: z.email(), subject: z.string() }),
+  maxAttempts: 5,
+  timeoutMs: 30_000,
+  handler: async (job, { signal }) => {
+    const res = await fetch(MAILER_URL, { method: "POST", body: JSON.stringify(job.payload), signal });
+    if (res.status === 429) return retry({ delayMs: 10_000, reason: "rate limited" });
+    if (!res.ok) throw new Error(`mailer ${res.status}`);
+  },
 });
 
-await queue.runMigrations(); // optional if already run
-
-const worker = queue.start(async (job) => {
-  // Do the work.
-  console.log("sending email", job.payload);
+const buildReport = defineJob("report.build", {
+  priority: -1,
+  handler: async (job: Job<{ accountId: string }>) => { /* ... */ },
 });
 
-await queue.enqueue({ to: "friend@example.com", subject: "Hey" });
+const skiplane = new Skiplane({ connectionString: process.env.DATABASE_URL, jobs: [sendEmail, buildReport] });
+
+await skiplane.enqueue(sendEmail, { to: "a@b.c", subject: "hi" });  // by definition
+await skiplane.enqueue("report.build", { accountId: "acc_1" });      // or by name, typed either way
+
+const worker = skiplane.work({ concurrency: 10 });
+// ...
+await worker.stop();      // or: await using worker = skiplane.work()
+await skiplane.close();
 ```
 
-See `examples/README.md` for a runnable script (`npm run example:basic`) that
-wires everything together, including event listeners and metrics.
+Run it with `npm run example:basic`; see `examples/basic/index.ts`.
 
-## Configuration
-
-### `JobQueueOptions`
-
-| Option               | Type                | Default             | Notes |
-| -------------------- | ------------------- | ------------------- | ----- |
-| `connectionString`   | `string`            | env `POSTGRES_URL`  | Optional if `pool` provided. |
-| `pool`               | `pg.Pool`           | `undefined`         | Supply your own pool to reuse connections. |
-| `tableName`          | `string`            | `skiplane_jobs`     | Must be a valid SQL identifier. |
-| `queueName`          | `string`            | `default`           | Logical queue label; can be overridden per job. |
-| `pollIntervalMs`     | `number`            | `200`               | Worker idle wait when no jobs are ready. |
-| `defaultMaxAttempts` | `number`            | `5`                 | Floor of `1`. |
-| `retryBackoff`       | `(attempt) => ms`   | exponential, 1s base, 60s cap | Attempt starts at `1`. Return delay in milliseconds. |
-| `concurrency`        | `number`            | `1`                 | Global default worker count. |
-| `autoMigrate`        | `boolean`           | `true`              | Disable to require `runMigrations()` manually. |
-| `migrationsTableName`| `string`            | `${tableName}_migrations` | Records applied migrations. |
-| `leaseMs`            | `number`            | `30000`             | Visibility timeout. Running jobs heartbeat every `leaseMs/3`; a job whose worker died is re-claimed after the lease expires. |
-| `schema`             | Standard Schema     | `undefined`         | Validates on `enqueue`, decodes before the handler. Zod, Valibot, ArkType, Effect (`Schema.toStandardSchemaV1`). |
-
-### Typed payloads with a schema
+## Defining jobs
 
 ```ts
-import { Schema } from "effect"; // or zod / valibot / arktype
-
-const Reminder = Schema.Struct({ userId: Schema.String, at: Schema.DateFromString });
-
-const queue = new JobQueue({ schema: Schema.toStandardSchemaV1(Reminder) });
-await queue.enqueue({ userId: "u1", at: "2026-12-24T18:00:00Z" }); // validated input
-queue.start(async (job) => job.payload.at.getTime());              // decoded: Date
-```
-
-Payloads that fail validation are rejected at `enqueue` with
-`PayloadValidationError`. A stored payload that no longer decodes (e.g. after a
-schema change) fails the job permanently instead of burning retries.
-
-### Enqueue options
-
-```ts
-await queue.enqueue(payload, {
-  id: "optional-uuid",     // default random UUID
-  queueName: "high-priority",
-  runAt: new Date(Date.now() + 30_000),
-  maxAttempts: 10
+defineJob(name, {
+  schema?,           // Standard Schema; enqueue takes its input type, handler gets its output type
+  handler,           // (job, { signal }) => void | retry(...) | fail(...)
+  maxAttempts?,      // default: SkiplaneOptions.defaultMaxAttempts (5)
+  backoff?,          // (attempt) => ms; default: SkiplaneOptions.backoff
+  timeoutMs?,        // aborts ctx.signal with JobTimeoutError
+  priority?,         // default priority for this kind (higher runs first)
+  removeOnComplete?, // delete the row instead of keeping it as `completed`
 });
 ```
 
-Jobs scheduled in the future stay hidden until `runAt` is reached.
+Without a `schema`, annotate the handler's `job` parameter (`Job<Payload>`)
+and that type is used for `enqueue`.
 
-### Transactional enqueue (outbox)
+### Handler outcomes
 
-Pass your own client to enqueue inside your transaction; the job becomes
-visible only if the transaction commits.
+| Handler does                     | Result |
+| -------------------------------- | ------ |
+| returns / resolves               | `completed` (or deleted with `removeOnComplete`) |
+| `return retry({ delayMs, reason })` | re-queued; **doesn't use an attempt** (`countAttempt: true` to use one) |
+| `return fail(reason)`            | `failed` now, remaining attempts skipped |
+| throws                           | re-queued after `backoff(attempt)`, `failed` after `maxAttempts` |
+| throws because `stop()` aborted it | re-queued immediately, attempt not used |
+| payload fails the schema         | `failed` now (it can never succeed) |
 
-```ts
-const client = await pool.connect();
-try {
-  await client.query("BEGIN");
-  await client.query("INSERT INTO orders ...");
-  await queue.enqueue({ orderId }, { client });
-  await client.query("COMMIT");
-} catch (e) {
-  await client.query("ROLLBACK");
-  throw e;
-} finally {
-  client.release();
-}
-```
+`ctx.signal` is aborted on `stop()`, on `timeoutMs`, or when the worker lost
+the lease. `signal.reason` tells you which: an `AbortError`,
+`JobTimeoutError` or `LeaseLostError`.
 
-### Worker control
+### Schemas
 
 ```ts
-const controller = queue.start(handler, {
-  concurrency: 5,
-  pollIntervalMs: 100,
-  queueName: "email-high",
-  signal: abortController.signal
+import { Schema } from "effect";
+
+const reminder = defineJob("reminder", {
+  schema: Schema.toStandardSchemaV1(Schema.Struct({ userId: Schema.String, at: Schema.DateFromString })),
+  handler: async (job) => schedule(job.payload.at),   // at: Date
 });
-
-await controller.stop(); // Graceful shutdown
+await skiplane.enqueue(reminder, { userId: "u1", at: "2026-12-24T18:00:00Z" }); // at: string
 ```
 
-All workers share a single `WorkerPool` per queue instance. Stopping aborts the
-handler's `signal` and waits for in-flight jobs to finish before returning.
+Payloads are validated at `enqueue` (a `PayloadValidationError` is thrown at
+the call site) and the *input* is stored as JSON, so the schema input must be
+JSON-serializable. Workers and `getJob` decode it with the same schema.
+
+## Options
+
+### `new Skiplane(options)`
+
+| Option               | Default                   | Notes |
+| -------------------- | ------------------------- | ----- |
+| `jobs`               | (required)                | Job definitions; names must be unique. |
+| `connectionString`   | env `POSTGRES_URL` / `DATABASE_URL` | Or pass `pool`. |
+| `pool`               |                           | Your `pg.Pool`. Not ended by `close()`. |
+| `tableName`          | `skiplane_jobs`           | Valid SQL identifier, at most 63 characters. |
+| `migrationsTableName`| `${tableName}_migrations` | |
+| `autoMigrate`        | `true`                    | `false`: call `runMigrations()` in your deploy step. |
+| `defaultMaxAttempts` | `5`                       | |
+| `backoff`            | `exponentialBackoff()`    | 1s base, 60s cap, equal jitter. |
+| `leaseMs`            | `30000`                   | Visibility timeout, renewed every `leaseMs/3`. |
+| `pollIntervalMs`     | `1000`                    | Fallback when no notification arrives. |
+| `listen`             | `true`                    | LISTEN/NOTIFY wake-ups. Disable behind PgBouncer in transaction mode. |
+
+### `enqueue(job, payload, options)` → `{ id, deduplicated }`
+
+| Option      | Notes |
+| ----------- | ----- |
+| `runAt`     | Absolute `Date`. |
+| `delayMs`   | Relative to the database clock (no app/DB clock skew). |
+| `priority`  | Overrides the job's default. |
+| `maxAttempts` | Overrides the job's default. |
+| `dedupeKey` | While a job with the same kind and key is queued or processing, returns its id with `deduplicated: true`. |
+| `client`    | A `PoolClient` in your transaction: the job and its NOTIFY exist only if you commit. |
+
+`enqueueMany(job, payloads, options)` inserts many jobs of one kind in a single
+statement and returns their ids.
+
+### `work(options)` → `Worker`
+
+| Option           | Default         | Notes |
+| ---------------- | --------------- | ----- |
+| `kinds`          | all registered  | Only these kinds are claimed, so it's safe to deploy new kinds gradually. |
+| `concurrency`    | `1`             | One poller fills this many slots, with batched claims. |
+| `pollIntervalMs` | instance option | |
+| `signal`         |                 | Aborting it equals `worker.stop()`. |
+
+You can call `work()` more than once, for example a separate worker with
+`concurrency: 1` for `["report.build"]`.
+
+## Delivery guarantees
+
+Delivery is **at-least-once**; write idempotent handlers. Each claim writes a
+fresh lease token and `locked_until`. Workers renew all their leases in one
+statement every `leaseMs/3`. If a worker dies, any worker's reaper re-queues the
+job once the lease expires (or fails it if attempts are used up) and emits
+`jobStalled`. Every state change is conditioned on the lease token, so a worker
+that lost its lease can't overwrite the new owner's result: its `signal` is
+aborted and a `LeaseLostError` is emitted on `error`.
+
+## Operations
 
 ```ts
-queue.start(async (job, { signal }) => {
-  await fetch(url, { signal }); // aborted on stop() or if the lease is lost
-});
+await skiplane.getJob(id);                       // typed union by kind, payload decoded
+await skiplane.cancel(id);                       // queued → cancelled
+await skiplane.retry(id, { delayMs: 0 });        // failed/cancelled → queued, attempts reset
+await skiplane.prune({ olderThanMs: 7 * 86_400_000, statuses: ["completed", "cancelled"] });
+await skiplane.metrics("email.send");           // counts by status, stalled, oldestQueuedAt
 ```
 
-The queue is `AsyncDisposable`: `await using queue = new JobQueue(...)`.
+## Events
 
-### Delivery guarantees
+`skiplane.on(event, listener)` (also `once` and `off`). `job` is typed as a union
+discriminated by `kind`.
 
-Delivery is **at-least-once**. Each claim takes a lease (`leaseMs`) that the
-worker renews while the handler runs. If a worker crashes, the job is re-claimed
-once its lease expires. `attempts` acts as a fencing token, so a worker that
-lost its lease cannot overwrite the new owner's result; its `signal` is aborted
-and a `StalledJobError` is emitted on `error`. A re-claimed job that is already
-out of attempts is marked `failed` without running again. Handlers should be
-idempotent.
+| Event          | Payload                       |
+| -------------- | ----------------------------- |
+| `jobStarted`   | `{ job }`                     |
+| `jobCompleted` | `{ job, durationMs }`         |
+| `jobFailed`    | `{ job, error, willRetry }`   |
+| `jobRetried`   | `{ job, delayMs, reason }`: `retry()` result or shutdown hand-back |
+| `jobStalled`   | `{ job, willRetry }`: reaped after lease expiry |
+| `error`        | `{ error }`: DB errors, lost leases, listener exceptions |
 
-## Observability
-
-Skiplane emits events via Node's `EventEmitter`. Subscribe with `queue.on()`.
-
-| Event           | Payload                                               | Purpose |
-| --------------- | ------------------------------------------------------ | ------- |
-| `jobReserved`   | `{ job }`                                              | Inspect reservation latency. |
-| `jobStarted`    | `{ job }`                                              | Start of handler execution. |
-| `jobCompleted`  | `{ job, durationMs }`                                  | Measure run time and throughput. |
-| `jobFailed`     | `{ job, error, willRetry }`                            | Alert on failures or retries. |
-| `idle`          | `{ durationMs }`                                       | Detect empty queues or adjust polling. |
-| `error`         | `{ error }`                                            | Surface unexpected worker errors. |
-
-Listener exceptions never affect job state. Errors thrown by listeners are
-forwarded to `error` listeners. With no `error` listener, worker errors are
-dropped and the worker keeps polling.
-
-Metrics are available via `queue.getMetrics(queueName?)`, returning counts by
-status and the oldest queued job timestamp.
+Listener exceptions never affect job state, and `error` with no listener never
+crashes a worker.
 
 ## Migrations
 
-- **Automatic**: default behavior. The first queue interaction runs migrations
-  (schema creation, index management), each in a transaction serialized by an
-  exclusive lock on the migrations table.
-- **Manual**: set `autoMigrate: false` and invoke `await queue.runMigrations()`
-  during deploys or inside your migration tooling (it can be a different
-  process). Other operations check the migrations table and throw until
-  every migration has been applied.
+Migrations are tracked in `<tableName>_migrations` and serialized across
+processes with an advisory lock. With `autoMigrate: false`, the other methods
+check the migrations table, so a separate deploy process can run them.
 
-The migration controller records applied steps in
-`<tableName>_migrations`, making each deployment idempotent.
+## Upgrading from 1.x
 
-## Architecture (deep modules)
+1. **Stop all 1.x workers**, then run `runMigrations()` (or start 2.x with
+   `autoMigrate`). Migration 3 renames `queue_name` to `kind`, adds `priority`,
+   `dedupe_key` and `locked_by` plus new indexes, and marks jobs left
+   `processing` by 1.x for immediate re-queueing.
+2. `new JobQueue<T>({ queueName })` + `queue.start(handler)` becomes
+   `defineJob(queueName, { handler })` + `new Skiplane({ jobs })` + `skiplane.work()`.
+   Use your old queue names as job names to drain existing rows.
+3. API changes:
 
-- **`JobQueue` (facade)** — the only exported class. It coordinates the store,
-  migration controller, and worker pool while exposing a narrow public API.
-- **`PgQueueStore`** — encapsulates all SQL. The rest of the system never
-  constructs raw queries, keeping database knowledge isolated.
-- **`MigrationController`** — responsible for schema evolution, locking, and
-  bookkeeping so callers treat migrations as a single action.
-- **`WorkerPool`** — manages concurrency, retries, and event emission; the queue
-  only observes its start/stop hook.
-- **`types.ts`** — shared contracts (jobs, handlers, events) so modules stay in
-  sync without tight coupling.
-
-This structure follows Ousterhout’s principle of deep modules: complex internals
-(`for update` queries, transactions, delay logic) stay hidden, while users only
-handle a minimal surface (`enqueue`, `start`, `stop`, `getJob`).
+| 1.x | 2.x |
+| --- | --- |
+| `queue.enqueue(payload, { queueName, id })` → `string` | `skiplane.enqueue(job, payload, { dedupeKey })` → `{ id, deduplicated }` |
+| `queue.start(handler, opts)` / `controller.stop()` | `skiplane.work(opts)` / `worker.stop()` (also `await using`) |
+| `retryBackoff` | `backoff` (and per job), jittered by default |
+| `queue.getMetrics(queueName)` | `skiplane.metrics(kind)` (adds `cancelled` and `stalled`) |
+| `queue.destroy()` | `skiplane.close()` |
+| `queue.runMigrations()` | `skiplane.runMigrations()` |
+| events `jobReserved`, `idle` | removed (`jobStarted`; use `metrics()` for idleness) |
+| `pollIntervalMs` default 200 | default 1000, with LISTEN/NOTIFY for immediate pickup |
 
 ## Development
 
-1. Install dependencies
-   ```bash
-   npm install
-   ```
-2. Run the TypeScript build
-   ```bash
-   npm run build
-   ```
-3. Lint the source and tests
-   ```bash
-   npm run lint
-   ```
-4. Execute the Vitest suite (requires Postgres)
-   ```bash
-   docker compose up -d db
-   npm test
-   docker compose down
-   ```
-5. Try the example app
-   ```bash
-   docker compose up -d db
-   POSTGRES_URL="postgres://postgres:postgres@localhost:5432/skiplane" npm run example:basic
-   docker compose down
-   ```
+```bash
+npm install
+docker compose up -d db
+npm run build && npm run typecheck && npm run lint && npm test
+```
 
-## Testing philosophy
-
-Tests live in `tests/` and connect to a real database to cover migrations,
-retries, and error flows. Helpers generate per-test tables to avoid cross-test
-interference. The integration focus keeps modules deep—the testers do not peek
-into internals and instead exercise public behavior.
-
-## Contributing
-
-Pull requests are welcome. Please:
-
-- Run `npm run lint`, `npm run build`, and `npm test` before submitting.
-- Add or update tests for new behavior.
-- Keep modules deep and interfaces minimal in line with the design philosophy.
+Tests run against a real Postgres (`DATABASE_URL` or `POSTGRES_URL`, defaulting
+to `postgres://postgres:postgres@localhost:5432/skiplane`), each in its own
+table. `tests/skiplane.test.ts` also contains compile-time type tests checked
+by `npm run typecheck`.
 
 ## License
 
