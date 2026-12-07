@@ -33,7 +33,8 @@
     "test:coverage": "vitest run --coverage",
     "dev": "vitest --watch",
     "prepare": "npm run build",
-    "example:basic": "tsx examples/basic/index.ts"
+    "example:basic": "tsx examples/basic/index.ts",
+    "bench": "bench/suite.sh"
   },
   "keywords": [
     "effect",
