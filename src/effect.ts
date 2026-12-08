@@ -215,7 +215,10 @@ export interface SkiplaneService<J extends readonly AnyEffectJob[]> {
 }
 
 export interface EffectSkiplaneOptions<J extends readonly AnyEffectJob[]>
-  extends Omit<SkiplaneOptions<readonly AnyJobDefinition[]>, "jobs"> {
+  extends Omit<
+    SkiplaneOptions<readonly AnyJobDefinition[]>,
+    "jobs" | "schedules"
+  > {
   jobs: J;
 }
 

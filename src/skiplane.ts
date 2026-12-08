@@ -10,13 +10,34 @@ import {
 import { DuplicateJobError } from "./errors.js";
 import { SafeEmitter } from "./internal/emitter.js";
 import {
+  CORE_SCHEMA_VERSION,
   MigrationController,
   type MigrationStatus,
   resolveTableNames,
+  SCHEDULES_SCHEMA_VERSION,
 } from "./internal/migration-controller.js";
 import { Notifier } from "./internal/notifier.js";
 import { type NewJob, PgQueueStore } from "./internal/pg-store.js";
-import { clampInt, MAX_INT4, MAX_TIMER_MS, MIN_INT4 } from "./internal/sql.js";
+import {
+  CATCH_UP_VALUES,
+  type CatchUp,
+  cronFor,
+  nextTick,
+  OVERLAP_VALUES,
+  type Overlap,
+  overlapKey,
+  type ResolvedSchedule,
+  type ScheduleRow,
+  Scheduler,
+  schedulesTableName,
+} from "./internal/scheduler.js";
+import {
+  clampInt,
+  MAX_INT4,
+  MAX_TIMER_MS,
+  MIN_INT4,
+  quoteIdentifier,
+} from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import type {
@@ -27,9 +48,75 @@ import type {
   QueueMetrics,
 } from "./types.js";
 
+/**
+ * Enqueue `job` on a cron schedule. Declared in code and upserted (by `name`)
+ * into the schedules table when the first worker starts; any running worker
+ * of any process enqueues each tick once.
+ */
+export type Schedule<D extends AnyJobDefinition> = {
+  /** Unique across the table; renaming creates a new schedule. */
+  name: string;
+  job: D;
+  /**
+   * 5 fields (minute precision) or 6 (leading seconds), plus `@hourly`,
+   * `@daily`, … `L`, `W` and `#` work too. Parsed by croner.
+   */
+  cron: string;
+  /** IANA zone the pattern is read in, e.g. `"Europe/Budapest"`. Default `"UTC"`. */
+  timezone?: string;
+  /**
+   * Ticks missed while nothing was running (downtime, a long pause):
+   * `"latest"` runs the most recent one (default), `"none"` skips them (a
+   * tick seen more than a minute late counts as missed), `"all"` runs every
+   * one of them, oldest first.
+   */
+  catchUp?: CatchUp;
+  /**
+   * `"skip"` drops a tick while the previous run is still queued or
+   * processing. Default `"allow"`.
+   */
+  overlap?: Overlap;
+  /** Default: the job's `priority`, else 0. */
+  priority?: number;
+  /** Default: the job's `maxAttempts`, else `defaultMaxAttempts`. */
+  maxAttempts?: number;
+} & (undefined extends InputOf<D>
+  ? { payload?: InputOf<D> }
+  : { payload: InputOf<D> });
+
+/** A `Schedule` for any of `D`'s job kinds. */
+export type ScheduleOf<D extends AnyJobDefinition> = D extends AnyJobDefinition
+  ? Schedule<D>
+  : never;
+
+export interface ScheduleInfo {
+  name: string;
+  kind: string;
+  cron: string;
+  timezone: string;
+  payload: unknown;
+  catchUp: CatchUp;
+  overlap: Overlap;
+  paused: boolean;
+  /** Oldest tick not enqueued yet. */
+  nextRunAt: Date;
+  /** Tick most recently enqueued. */
+  lastRunAt: Date | null;
+  /**
+   * Whether this instance declares it. Rows no instance declares any more
+   * (a renamed or deleted schedule) are never ticked; `removeSchedule()` them.
+   */
+  declared: boolean;
+}
+
 export interface SkiplaneOptions<J extends readonly AnyJobDefinition[]> {
   /** Every job kind this instance can enqueue or run. Names must be unique. */
   jobs: J;
+  /**
+   * Cron schedules, ticked by this instance's workers. Requires schema
+   * version 4 (applied by `autoMigrate`, or `npx skiplane migrate`).
+   */
+  schedules?: readonly ScheduleOf<J[number]>[];
   connectionString?: string;
   pool?: Pool;
   tableName?: string;
@@ -138,6 +225,9 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   private readonly store: PgQueueStore;
   private readonly migrations: MigrationController;
   private readonly notifier?: Notifier;
+  private readonly scheduler?: Scheduler;
+  private readonly schedulesTable: string;
+  private readonly schedulesMigrations: MigrationController;
   private readonly definitions = new Map<string, AnyJobDefinition>();
   private readonly events = new SafeEmitter<WorkerEvents>();
   private readonly workers = new Set<Worker>();
@@ -196,11 +286,33 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       ),
     };
     this.store = new PgQueueStore(this.pool, tableName);
+    this.schedulesTable = quoteIdentifier(schedulesTableName(tableName));
+    const schedules = this.resolveSchedules(options.schedules ?? []);
     this.migrations = new MigrationController(
       this.pool,
       tableName,
       migrationsTableName,
+      schedules.length > 0 ? SCHEDULES_SCHEMA_VERSION : CORE_SCHEMA_VERSION,
     );
+    this.schedulesMigrations =
+      schedules.length > 0
+        ? this.migrations
+        : new MigrationController(
+            this.pool,
+            tableName,
+            migrationsTableName,
+            SCHEDULES_SCHEMA_VERSION,
+          );
+    if (schedules.length > 0) {
+      this.scheduler = new Scheduler(
+        this.pool,
+        this.store,
+        tableName,
+        schedules,
+        this.events,
+        () => this.validateSchedules(options.schedules ?? []),
+      );
+    }
     if (options.listen ?? true) {
       this.notifier = new Notifier(this.pool, this.store.channel, (error) =>
         this.events.emit("error", { error }),
@@ -358,6 +470,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       ensureReady: () => this.ensureMigrations(),
       events: this.events,
       notifier: this.notifier,
+      scheduler: this.scheduler,
       externalSignal: options.signal,
       onStop: () => {
         this.workers.delete(worker);
@@ -440,6 +553,137 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     return this.store.metrics(kind ?? null);
   }
 
+  /** Every schedule in the table, including ones this instance doesn't declare. */
+  public async listSchedules(): Promise<ScheduleInfo[]> {
+    this.assertOpen("listSchedules");
+    await this.ensureSchedules();
+    const { rows } = await this.pool.query<ScheduleRow>(
+      `SELECT * FROM ${this.schedulesTable} ORDER BY name`,
+    );
+    const declared = this.scheduler?.declared ?? new Set<string>();
+    return rows.map((row) => ({
+      name: row.name,
+      kind: row.kind,
+      cron: row.cron,
+      timezone: row.timezone,
+      payload: row.payload,
+      catchUp: row.catch_up,
+      overlap: row.overlap,
+      paused: row.paused,
+      nextRunAt: row.next_run_at,
+      lastRunAt: row.last_run_at,
+      declared: declared.has(row.name),
+    }));
+  }
+
+  /**
+   * Stops enqueuing ticks until `resumeSchedule()`, for every process. Survives
+   * deploys: redeclaring a schedule doesn't resume it. False if it doesn't exist.
+   */
+  public async pauseSchedule(name: string): Promise<boolean> {
+    this.assertOpen("pauseSchedule");
+    await this.ensureSchedules();
+    const result = await this.pool.query(
+      `UPDATE ${this.schedulesTable} SET paused = TRUE, updated_at = NOW()
+       WHERE name = $1`,
+      [name],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /** Resumes from the next tick after now: ticks missed while paused are skipped. */
+  public async resumeSchedule(name: string): Promise<boolean> {
+    this.assertOpen("resumeSchedule");
+    await this.ensureSchedules();
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query<ScheduleRow & { db_now: Date }>(
+        `SELECT *, NOW() AS db_now FROM ${this.schedulesTable}
+         WHERE name = $1 FOR UPDATE`,
+        [name],
+      );
+      const row = rows[0];
+      const next = row ? nextTick(row.cron, row.timezone, row.db_now) : null;
+      if (row && next) {
+        await client.query(
+          `UPDATE ${this.schedulesTable}
+           SET paused = FALSE, next_run_at = $2, updated_at = NOW()
+           WHERE name = $1`,
+          [name, next],
+        );
+      }
+      await client.query("COMMIT");
+      return next !== null;
+    } catch (error) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Deletes a schedule's row. A schedule this or another running instance
+   * still declares comes back when that instance next starts.
+   */
+  public async removeSchedule(name: string): Promise<boolean> {
+    this.assertOpen("removeSchedule");
+    await this.ensureSchedules();
+    const result = await this.pool.query(
+      `DELETE FROM ${this.schedulesTable} WHERE name = $1`,
+      [name],
+    );
+    return (result.rowCount ?? 0) > 0;
+  }
+
+  /**
+   * Enqueues a run now with the schedule's payload and options, honouring
+   * `overlap`. Doesn't move the schedule. Null if the schedule doesn't exist.
+   */
+  public async triggerSchedule(
+    name: string,
+    options: { client?: Queryable } = {},
+  ): Promise<EnqueueResult | null> {
+    this.assertOpen("triggerSchedule");
+    await this.ensureSchedules();
+    const client = options.client ?? this.pool;
+    const { rows } = await client.query<ScheduleRow>(
+      `SELECT * FROM ${this.schedulesTable} WHERE name = $1`,
+      [name],
+    );
+    const row = rows[0];
+    if (!row) {
+      return null;
+    }
+    const dedupeKey = row.overlap === "skip" ? overlapKey(row.name) : null;
+    const { ids, inserted } = await this.store.insert(
+      [
+        {
+          kind: row.kind,
+          payload: row.payload,
+          priority: row.priority,
+          maxAttempts: row.max_attempts,
+          dedupeKey,
+          runAt: null,
+          delayMs: 0,
+        },
+      ],
+      client,
+    );
+    const id = ids[0] as string;
+    if (inserted.has(id) || dedupeKey === null) {
+      return { id, deduplicated: false };
+    }
+    const existing = await this.store.findActiveByDedupeKey(
+      row.kind,
+      dedupeKey,
+      client,
+    );
+    // The active run finished in between: it's fine to report no new run.
+    return { id: existing ?? id, deduplicated: true };
+  }
+
   /** Stops all workers, closes the LISTEN connection and an owned pool. */
   public close(): Promise<void> {
     this.closed = true;
@@ -515,5 +759,89 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   private ensureMigrations(): Promise<void> {
     return this.migrations.ensure({ apply: this.settings.autoMigrate });
+  }
+
+  private async ensureSchedules(): Promise<void> {
+    await this.schedulesMigrations.ensure({ apply: this.settings.autoMigrate });
+    await this.scheduler?.sync();
+  }
+
+  /** Checks what can be checked synchronously; payloads are validated before the first sync. */
+  private resolveSchedules(
+    schedules: readonly ScheduleOf<AnyJobDefinition>[],
+  ): ResolvedSchedule[] {
+    const names = new Set<string>();
+    return schedules.map((schedule) => {
+      if (!schedule.name) {
+        throw new Error("A schedule needs a non-empty name.");
+      }
+      if (names.has(schedule.name)) {
+        throw new Error(`Duplicate schedule name: ${schedule.name}`);
+      }
+      names.add(schedule.name);
+      const definition = this.resolve(schedule.job);
+      const timezone = schedule.timezone ?? "UTC";
+      const catchUp = schedule.catchUp ?? "latest";
+      const overlap = schedule.overlap ?? "allow";
+      if (!CATCH_UP_VALUES.includes(catchUp)) {
+        throw new Error(
+          `Schedule "${schedule.name}": catchUp must be one of ${CATCH_UP_VALUES.join(", ")}.`,
+        );
+      }
+      if (!OVERLAP_VALUES.includes(overlap)) {
+        throw new Error(
+          `Schedule "${schedule.name}": overlap must be one of ${OVERLAP_VALUES.join(", ")}.`,
+        );
+      }
+      const cron = cronFor(schedule.cron, timezone);
+      if (cron.nextRun() === null) {
+        throw new Error(
+          `Schedule "${schedule.name}": "${schedule.cron}" never fires.`,
+        );
+      }
+      return {
+        name: schedule.name,
+        kind: definition.name,
+        cron: schedule.cron,
+        timezone,
+        payload: schedule.payload,
+        priority: clampInt(
+          "priority",
+          schedule.priority,
+          definition.priority ?? 0,
+          MIN_INT4,
+          MAX_INT4,
+        ),
+        maxAttempts: clampInt(
+          "maxAttempts",
+          schedule.maxAttempts,
+          definition.maxAttempts ?? this.settings.defaultMaxAttempts,
+          1,
+          MAX_INT4,
+        ),
+        catchUp,
+        overlap,
+      };
+    });
+  }
+
+  private async validateSchedules(
+    schedules: readonly ScheduleOf<AnyJobDefinition>[],
+  ): Promise<void> {
+    for (const schedule of schedules) {
+      const schema = this.resolve(schedule.job).schema;
+      if (schema) {
+        try {
+          await validatePayload(schema, schedule.payload);
+        } catch (error) {
+          throw new Error(
+            `Schedule "${schedule.name}" has an invalid payload: ${
+              error instanceof Error ? error.message : String(error)
+            }`,
+            { cause: error },
+          );
+        }
+      }
+    }
   }
 }

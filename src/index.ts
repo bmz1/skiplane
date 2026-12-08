@@ -24,10 +24,14 @@ export {
   type MigrationStatus,
   migrationScripts,
 } from "./internal/migration-controller.js";
+export type { ScheduledRun } from "./internal/scheduler.js";
 export type { StandardSchemaV1 } from "./internal/standard-schema.js";
 export {
   type EnqueueOptions,
   type EnqueueResult,
+  type Schedule,
+  type ScheduleInfo,
+  type ScheduleOf,
   Skiplane,
   type SkiplaneEvents,
   type SkiplaneOptions,
