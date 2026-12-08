@@ -201,11 +201,15 @@ describe("schedules", () => {
     await Promise.all(apps.map((app) => app.close()));
 
     const rows = await jobs(table);
-    const ticks = rows.map((r) => r.available_at.getTime());
+    // Use the tick times the schedulers reported: a job still running when
+    // close() stops its worker is handed back with available_at = NOW().
+    const ticks = runs.map((r) => r.scheduledFor.getTime());
     expect(new Set(ticks).size).toBe(ticks.length);
-    console.log(rows.map((r) => r.available_at.toISOString()));
     expect(ticks.every((t) => t % 1000 === 0)).toBe(true);
     expect(rows.length).toBe(runs.length);
+    expect(new Set(rows.map((r) => r.id))).toEqual(
+      new Set(runs.map((r) => r.jobId)),
+    );
     expect(rows[0]).toMatchObject({
       kind: "report",
       payload: { scope: "all" },
