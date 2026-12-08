@@ -1,6 +1,11 @@
 import type { Pool } from "pg";
 
-import { derivedIdentifier, quoteIdentifier } from "./sql.js";
+import { SchemaNotMigratedError } from "../errors.js";
+import {
+  assertValidIdentifier,
+  derivedIdentifier,
+  quoteIdentifier,
+} from "./sql.js";
 
 interface Migration {
   id: number;
@@ -8,8 +13,86 @@ interface Migration {
   statements: string[];
 }
 
-const NOT_MIGRATED =
-  "Migrations have not been run. Call runMigrations() before using the queue or enable autoMigrate.";
+export const DEFAULT_TABLE_NAME = "skiplane_jobs";
+
+export function resolveTableNames(options: {
+  tableName?: string;
+  migrationsTableName?: string;
+}): { tableName: string; migrationsTableName: string } {
+  const tableName = options.tableName ?? DEFAULT_TABLE_NAME;
+  const migrationsTableName =
+    options.migrationsTableName ?? derivedIdentifier(tableName, "migrations");
+  assertValidIdentifier(tableName);
+  assertValidIdentifier(migrationsTableName);
+  return { tableName, migrationsTableName };
+}
+
+export interface MigrationStatus {
+  /** Highest applied version, `0` when the migrations table doesn't exist. */
+  currentVersion: number;
+  /** Version this build of Skiplane needs. */
+  requiredVersion: number;
+  /** Migrations this build knows that are not applied yet, in order. */
+  pending: { version: number; name: string }[];
+  upToDate: boolean;
+}
+
+export interface MigrationScript {
+  version: number;
+  name: string;
+  /**
+   * The migration's statements followed by the bookkeeping that records it
+   * in Skiplane's migrations table, so `autoMigrate: false` accepts it. No
+   * BEGIN/COMMIT: Flyway, Liquibase and friends add their own transaction.
+   */
+  sql: string;
+}
+
+export interface MigrationScriptOptions {
+  tableName?: string;
+  migrationsTableName?: string;
+  /** Only migrations with a version above this one. Default `0` (all). */
+  after?: number;
+}
+
+/**
+ * The SQL Skiplane would run, for applying migrations with your own tooling
+ * instead of `autoMigrate`. Pass the same table names as to `new Skiplane()`.
+ */
+export function migrationScripts(
+  options: MigrationScriptOptions = {},
+): MigrationScript[] {
+  const { tableName, migrationsTableName } = resolveTableNames(options);
+  const after = options.after ?? 0;
+  const migrationsTable = quoteIdentifier(migrationsTableName);
+  return buildMigrations(tableName)
+    .filter((m) => m.id > after)
+    .map((m) => ({
+      version: m.id,
+      name: m.name,
+      sql: `${[
+        createMigrationsTableSql(migrationsTable),
+        ...m.statements.map(dedent),
+        `INSERT INTO ${migrationsTable} (id, name) VALUES (${m.id}, '${m.name}')
+ON CONFLICT (id) DO NOTHING`,
+      ].join(";\n\n")};\n`,
+    }));
+}
+
+function createMigrationsTableSql(migrationsTable: string): string {
+  return `CREATE TABLE IF NOT EXISTS ${migrationsTable} (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+)`;
+}
+
+/** Strips the source indentation of continuation lines. */
+function dedent(statement: string): string {
+  return statement.replace(/\n[ ]{8,10}/g, (m) =>
+    m.length > 9 ? "\n  " : "\n",
+  );
+}
 
 export class MigrationController {
   private readonly migrationsTable: string;
@@ -28,6 +111,26 @@ export class MigrationController {
 
   public get latestId(): number {
     return Math.max(...this.migrations.map((m) => m.id));
+  }
+
+  public async status(): Promise<MigrationStatus> {
+    const currentVersion = await this.currentVersion();
+    const pending = this.migrations
+      .filter((m) => m.id > currentVersion)
+      .map((m) => ({ version: m.id, name: m.name }));
+    return {
+      currentVersion,
+      requiredVersion: this.latestId,
+      pending,
+      upToDate: currentVersion >= this.latestId,
+    };
+  }
+
+  /** Re-checks the database even if an earlier check passed. */
+  public async verifyNow(): Promise<void> {
+    await this.pending?.catch(() => {});
+    this.complete = false;
+    await this.ensure({ apply: false });
   }
 
   /**
@@ -54,19 +157,28 @@ export class MigrationController {
     await this.ensure({ apply: true });
   }
 
-  private async verify(): Promise<void> {
+  private async currentVersion(): Promise<number> {
     const exists = await this.pool.query<{ exists: boolean }>(
       "SELECT to_regclass($1) IS NOT NULL AS exists",
       [this.migrationsTable],
     );
     if (!exists.rows[0]?.exists) {
-      throw new Error(NOT_MIGRATED);
+      return 0;
     }
     const result = await this.pool.query<{ max: number | null }>(
       `SELECT MAX(id) AS max FROM ${this.migrationsTable}`,
     );
-    if ((result.rows[0]?.max ?? 0) < this.latestId) {
-      throw new Error(NOT_MIGRATED);
+    return result.rows[0]?.max ?? 0;
+  }
+
+  private async verify(): Promise<void> {
+    const currentVersion = await this.currentVersion();
+    if (currentVersion < this.latestId) {
+      throw new SchemaNotMigratedError({
+        currentVersion,
+        requiredVersion: this.latestId,
+        migrationsTable: this.migrationsTable,
+      });
     }
   }
 
@@ -84,13 +196,7 @@ export class MigrationController {
       );
       locked = true;
 
-      await client.query(
-        `CREATE TABLE IF NOT EXISTS ${this.migrationsTable} (
-          id INTEGER PRIMARY KEY,
-          name TEXT NOT NULL,
-          applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        )`,
-      );
+      await client.query(createMigrationsTableSql(this.migrationsTable));
 
       for (const migration of this.migrations) {
         await client.query("BEGIN");

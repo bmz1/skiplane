@@ -9,17 +9,14 @@ import {
 } from "./define-job.js";
 import { DuplicateJobError } from "./errors.js";
 import { SafeEmitter } from "./internal/emitter.js";
-import { MigrationController } from "./internal/migration-controller.js";
+import {
+  MigrationController,
+  type MigrationStatus,
+  resolveTableNames,
+} from "./internal/migration-controller.js";
 import { Notifier } from "./internal/notifier.js";
 import { type NewJob, PgQueueStore } from "./internal/pg-store.js";
-import {
-  assertValidIdentifier,
-  clampInt,
-  derivedIdentifier,
-  MAX_INT4,
-  MAX_TIMER_MS,
-  MIN_INT4,
-} from "./internal/sql.js";
+import { clampInt, MAX_INT4, MAX_TIMER_MS, MIN_INT4 } from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import type {
@@ -37,7 +34,12 @@ export interface SkiplaneOptions<J extends readonly AnyJobDefinition[]> {
   pool?: Pool;
   tableName?: string;
   migrationsTableName?: string;
-  /** Run migrations on first use. Default `true`. */
+  /**
+   * Run migrations on first use. Default `true`. Set `false` to apply them
+   * yourself (`npx skiplane migrate`, `runMigrations()`, or the SQL from
+   * `npx skiplane sql` in Flyway/Liquibase/…): Skiplane then only checks the
+   * schema version and throws `SchemaNotMigratedError` if it's behind.
+   */
   autoMigrate?: boolean;
   /** Default for jobs without `maxAttempts`. Default 5. */
   defaultMaxAttempts?: number;
@@ -172,11 +174,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       this.definitions.set(definition.name, definition);
     }
 
-    const tableName = options.tableName ?? "skiplane_jobs";
-    const migrationsTableName =
-      options.migrationsTableName ?? derivedIdentifier(tableName, "migrations");
-    assertValidIdentifier(tableName);
-    assertValidIdentifier(migrationsTableName);
+    const { tableName, migrationsTableName } = resolveTableNames(options);
 
     this.settings = {
       autoMigrate: options.autoMigrate ?? true,
@@ -237,6 +235,22 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   public async runMigrations(): Promise<void> {
     this.assertOpen("runMigrations");
     return this.migrations.run();
+  }
+
+  /** Applied and required schema versions. Never changes the schema. */
+  public async migrationStatus(): Promise<MigrationStatus> {
+    this.assertOpen("migrationStatus");
+    return this.migrations.status();
+  }
+
+  /**
+   * Throws `SchemaNotMigratedError` if the schema is behind. Call it at boot
+   * with `autoMigrate: false` to fail fast instead of on the first enqueue.
+   * Never changes the schema, whatever `autoMigrate` is.
+   */
+  public async verifyMigrations(): Promise<void> {
+    this.assertOpen("verifyMigrations");
+    return this.migrations.verifyNow();
   }
 
   public enqueue<D extends Defs<J>>(

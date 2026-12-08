@@ -375,6 +375,39 @@ const skiplane = new Skiplane({
 To unit-test a handler, call `definition.handler(job, { signal })` directly.
 </details>
 
+<details>
+<summary><b>Running migrations yourself (Flyway, Liquibase, deploy step)</b></summary>
+
+Set `autoMigrate: false`. Skiplane then never changes the schema: it checks the
+version in `<table>_migrations` and throws `SchemaNotMigratedError` (with
+`currentVersion` and `requiredVersion`) if the database is behind. Call
+`verifyMigrations()` at boot to fail fast instead of on the first enqueue:
+
+```ts
+const skiplane = new Skiplane({ pool, jobs, autoMigrate: false });
+await skiplane.verifyMigrations(); // throws SchemaNotMigratedError if behind
+```
+
+Then apply migrations whichever way fits your pipeline. The `skiplane` CLI
+reads `POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
+`--table` / `--migrations-table` as the constructor:
+
+```sh
+npx skiplane migrate                 # apply pending migrations (runMigrations())
+npx skiplane status                  # current vs required version (--json)
+npx skiplane check                   # exit 1 if behind: a CI or deploy gate
+npx skiplane sql --out db/skiplane   # V1__create_jobs_table.sql, … for Flyway/Liquibase
+npx skiplane sql --after 2 | psql    # print SQL, one transaction per migration
+```
+
+The same SQL is available as `migrationScripts({ tableName?, migrationsTableName?, after? })`.
+Each script also records itself in `<table>_migrations`, so the runtime check
+and `runMigrations()` agree with whatever tool applied it. Scripts carry no
+`BEGIN`/`COMMIT`; Flyway and Liquibase wrap each in a transaction. When you
+upgrade Skiplane, regenerate them: new migrations get new version numbers and
+existing ones never change.
+</details>
+
 ## Effect
 
 `skiplane/effect` is a first-class integration for **Effect v4**. `effect` is
@@ -454,6 +487,8 @@ write idempotent handlers, using `job.id` as the idempotency key where it helps.
 
 **Migrations** are versioned in `<table>_migrations` and serialized across
 processes with an advisory lock. Several replicas can boot at the same time.
+With `autoMigrate: false` the schema is only read; see
+[Running migrations yourself](#recipes).
 
 ## API reference
 
@@ -466,7 +501,7 @@ processes with an advisory lock. Several replicas can boot at the same time.
 | `connectionString` | `$POSTGRES_URL` ?? `$DATABASE_URL` | Used when `pool` is omitted. `close()` ends that pool. |
 | `tableName` | `"skiplane_jobs"` | A valid SQL identifier of at most 63 characters. |
 | `migrationsTableName` | `` `${tableName}_migrations` `` | |
-| `autoMigrate` | `true` | If `false`, run `runMigrations()` in your deploy step; other calls verify the schema version. |
+| `autoMigrate` | `true` | If `false`, Skiplane never changes the schema; calls verify the version and throw `SchemaNotMigratedError`. See [Running migrations yourself](#recipes). |
 | `defaultMaxAttempts` | `5` | |
 | `backoff` | `exponentialBackoff()` | Retry delay for thrown errors: `(attempt) => ms`. |
 | `leaseMs` | `30_000` | Visibility timeout. Renewed every `leaseMs / 3`. |
@@ -487,6 +522,8 @@ processes with an advisory lock. Several replicas can boot at the same time.
 | `metrics(kind?)` | `QueueMetrics` | Counts by status, `stalled`, `oldestQueuedAt`. One query. |
 | `on / once / off(event, listener)` | `this` | See events below. |
 | `runMigrations()` | `void` | Idempotent. |
+| `migrationStatus()` | `MigrationStatus` | `{ currentVersion, requiredVersion, pending, upToDate }`. Read-only. |
+| `verifyMigrations()` | `void` | Throws `SchemaNotMigratedError` if the schema is behind. Read-only. |
 | `close()` | `void` | Stops workers, the `LISTEN` connection and an owned pool. Also `await using`. Every other method rejects afterwards. |
 
 `Worker`: `stop({ timeoutMs? }?)`, `activeJobs`, `[Symbol.asyncDispose]`.
@@ -517,6 +554,7 @@ is ignored rather than crashing the process.
 | `StalledJobError` | The job's lease expired before it finished. |
 | `JobFailedError` | The handler returned `fail(reason)`. |
 | `DuplicateJobError` | An insert conflicted and no active duplicate could be found. |
+| `SchemaNotMigratedError` | `autoMigrate: false` and the schema is behind (`.currentVersion`, `.requiredVersion`). |
 
 ## Production checklist
 
@@ -533,8 +571,9 @@ is ignored rather than crashing the process.
   (`metrics().oldestQueuedAt`).
 - **Keep `leaseMs`** comfortably above your worst event-loop stall; the
   default of 30 s is generous.
-- With `autoMigrate: false`, run `runMigrations()` before starting new
-  versions.
+- With `autoMigrate: false`, apply migrations (`npx skiplane migrate`, or
+  the SQL from `npx skiplane sql`) before starting new versions, and call
+  `verifyMigrations()` at boot.
 
 ## Upgrading from 1.x
 

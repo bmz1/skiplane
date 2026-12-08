@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { defineJob, type Job } from "../src/index.js";
+import { run as cli } from "../src/cli.js";
+import {
+  defineJob,
+  type Job,
+  migrationScripts,
+  SchemaNotMigratedError,
+} from "../src/index.js";
 import { makeSkiplane, row, tableName, waitFor } from "./helpers.js";
 import { testPool } from "./setup.js";
 
@@ -109,5 +115,130 @@ describe("migrations", () => {
     });
     await expect(s.runMigrations()).rejects.toThrow(/lock timeout/);
     expect(releasedWith).toBeInstanceOf(Error);
+  });
+
+  it("verifyMigrations fails fast with the versions involved, and migrationStatus reports them", async () => {
+    const noop = defineJob("noop", { handler: async () => {} });
+    const table = tableName();
+    const app = makeSkiplane({
+      jobs: [noop],
+      tableName: table,
+      autoMigrate: false,
+    });
+    expect(await app.migrationStatus()).toEqual({
+      currentVersion: 0,
+      requiredVersion: 3,
+      pending: [
+        { version: 1, name: "create_jobs_table" },
+        { version: 2, name: "add_job_lease" },
+        { version: 3, name: "v2_kinds_priority_dedupe" },
+      ],
+      upToDate: false,
+    });
+    const error = await app.verifyMigrations().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SchemaNotMigratedError);
+    expect(error).toMatchObject({ currentVersion: 0, requiredVersion: 3 });
+    // Nothing was created by checking.
+    const { rows } = await testPool.query(
+      "SELECT to_regclass($1) AS t, to_regclass($2) AS m",
+      [table, `${table}_migrations`],
+    );
+    expect(rows[0]).toEqual({ t: null, m: null });
+
+    // autoMigrate:true instances also only check here.
+    const auto = makeSkiplane({ jobs: [noop], tableName: table });
+    await expect(auto.verifyMigrations()).rejects.toBeInstanceOf(
+      SchemaNotMigratedError,
+    );
+
+    await auto.runMigrations();
+    await app.verifyMigrations();
+    expect(await app.migrationStatus()).toMatchObject({
+      currentVersion: 3,
+      pending: [],
+      upToDate: true,
+    });
+  });
+
+  it("migrationScripts applied by external tooling satisfy autoMigrate:false, one version at a time", async () => {
+    const noop = defineJob("noop", { handler: async () => {} });
+    const table = tableName();
+    const app = makeSkiplane({
+      jobs: [noop],
+      tableName: table,
+      autoMigrate: false,
+    });
+    const scripts = migrationScripts({ tableName: table });
+    expect(scripts.map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(migrationScripts({ tableName: table, after: 2 })).toEqual([
+      scripts[2],
+    ]);
+
+    // Like Flyway: each script in its own transaction, as one multi-statement string.
+    for (const script of scripts.slice(0, 2)) {
+      await testPool.query(`BEGIN; ${script.sql} COMMIT;`);
+    }
+    await expect(app.verifyMigrations()).rejects.toMatchObject({
+      currentVersion: 2,
+    });
+    await testPool.query(`BEGIN; ${scripts[2]?.sql} COMMIT;`);
+    await app.verifyMigrations();
+    expect((await app.enqueue(noop, undefined)).deduplicated).toBe(false);
+
+    // The runtime migrator agrees nothing is left to do.
+    await makeSkiplane({ jobs: [noop], tableName: table }).runMigrations();
+    const { rows } = await testPool.query(
+      `SELECT id, name FROM "${table}_migrations" ORDER BY id`,
+    );
+    expect(rows).toEqual(scripts.map((m) => ({ id: m.version, name: m.name })));
+  });
+
+  it("CLI: sql output pipes into psql, status/check gate on the version, migrate applies", async () => {
+    const table = tableName();
+    const io = () => {
+      const out = { stdout: "", stderr: "" };
+      return {
+        out,
+        io: {
+          stdout: (t: string) => {
+            out.stdout += t;
+          },
+          stderr: (t: string) => {
+            out.stderr += t;
+          },
+          env: { POSTGRES_URL: process.env.POSTGRES_URL },
+        },
+      };
+    };
+
+    const check = io();
+    expect(await cli(["check", "--table", table], check.io)).toBe(1);
+    expect(check.out.stdout).toMatch(/current version:\s+0/);
+
+    const sql = io();
+    expect(await cli(["sql", "--table", table], sql.io)).toBe(0);
+    await testPool.query(
+      sql.out.stdout.replace(/(COMMIT;)[\s\S]*$/, "$1"), // migration 1 only
+    );
+    const status = io();
+    expect(await cli(["status", "--table", table, "--json"], status.io)).toBe(
+      0,
+    );
+    expect(JSON.parse(status.out.stdout)).toMatchObject({
+      currentVersion: 1,
+      upToDate: false,
+    });
+
+    const migrate = io();
+    expect(await cli(["migrate", "--table", table], migrate.io)).toBe(0);
+    expect(migrate.out.stdout).toBe(
+      "applied 2 add_job_lease\napplied 3 v2_kinds_priority_dedupe\nNow at version 3.\n",
+    );
+    expect(await cli(["check", "--table", table], io().io)).toBe(0);
+
+    const bad = io();
+    expect(await cli(["sql", "--after", "x"], bad.io)).toBe(2);
+    expect(await cli(["nope"], bad.io)).toBe(2);
+    expect(await cli(["status"], { ...bad.io, env: {} })).toBe(2);
   });
 });

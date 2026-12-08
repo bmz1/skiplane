@@ -31,6 +31,7 @@ import {
   type Worker,
   type WorkOptions,
 } from "./skiplane.js";
+import type { MigrationStatus } from "./internal/migration-controller.js";
 import type { Job, JobResult, JobStatus, QueueMetrics } from "./types.js";
 
 export { exponentialBackoff, fail, retry } from "./define-job.js";
@@ -208,6 +209,9 @@ export interface SkiplaneService<J extends readonly AnyEffectJob[]> {
   }): Effect.Effect<number, SkiplaneError>;
   metrics(kind?: J[number]["name"]): Effect.Effect<QueueMetrics, SkiplaneError>;
   readonly runMigrations: Effect.Effect<void, SkiplaneError>;
+  readonly migrationStatus: Effect.Effect<MigrationStatus, SkiplaneError>;
+  /** Fails with `SkiplaneError` (cause `SchemaNotMigratedError`) if the schema is behind. */
+  readonly verifyMigrations: Effect.Effect<void, SkiplaneError>;
 }
 
 export interface EffectSkiplaneOptions<J extends readonly AnyEffectJob[]>
@@ -357,6 +361,12 @@ export const make = <const J extends readonly AnyEffectJob[]>(
       metrics: (kind?: string) =>
         attempt("metrics", () => client.metrics(kind)),
       runMigrations: attempt("runMigrations", () => client.runMigrations()),
+      migrationStatus: attempt("migrationStatus", () =>
+        client.migrationStatus(),
+      ),
+      verifyMigrations: attempt("verifyMigrations", () =>
+        client.verifyMigrations(),
+      ),
     };
 
     return service as unknown as SkiplaneService<J>;
