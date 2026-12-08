@@ -22,3 +22,29 @@ export class JobFailedError extends Error {
 export class DuplicateJobError extends Error {
   public override readonly name = "DuplicateJobError";
 }
+
+/**
+ * The database schema is older than this version of Skiplane needs, and
+ * `autoMigrate` is off. Apply the pending migrations (`npx skiplane migrate`,
+ * `runMigrations()`, or the SQL from `npx skiplane sql`) and restart.
+ */
+export class SchemaNotMigratedError extends Error {
+  public override readonly name = "SchemaNotMigratedError";
+  public readonly currentVersion: number;
+  public readonly requiredVersion: number;
+
+  public constructor(details: {
+    currentVersion: number;
+    requiredVersion: number;
+    migrationsTable: string;
+  }) {
+    super(
+      `Migrations have not been run: ${details.migrationsTable} is at version ${details.currentVersion}, ` +
+        `this version of Skiplane needs ${details.requiredVersion}. ` +
+        `Apply them with \`npx skiplane migrate\`, runMigrations(), or the SQL from \`npx skiplane sql --after ${details.currentVersion}\`, ` +
+        "or enable autoMigrate.",
+    );
+    this.currentVersion = details.currentVersion;
+    this.requiredVersion = details.requiredVersion;
+  }
+}

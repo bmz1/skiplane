@@ -15,8 +15,15 @@ export {
   JobTimeoutError,
   LeaseLostError,
   PayloadValidationError,
+  SchemaNotMigratedError,
   StalledJobError,
 } from "./errors.js";
+export {
+  type MigrationScript,
+  type MigrationScriptOptions,
+  type MigrationStatus,
+  migrationScripts,
+} from "./internal/migration-controller.js";
 export type { StandardSchemaV1 } from "./internal/standard-schema.js";
 export {
   type EnqueueOptions,
