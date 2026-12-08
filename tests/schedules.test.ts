@@ -378,7 +378,10 @@ describe("schedules", () => {
     // A database migrated by 2.1 (version 3), with autoMigrate off.
     await makeSkiplane({ jobs: [noop], tableName: table }).runMigrations();
     await testPool.query(`DROP TABLE "${table}_schedules"`);
-    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id = 4`);
+    await testPool.query(
+      `DROP TABLE "${table}_wf_signals", "${table}_wf_steps", "${table}_workflows"`,
+    );
+    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id >= 4`);
 
     const plain = makeSkiplane({
       jobs: [noop],
@@ -389,7 +392,10 @@ describe("schedules", () => {
     expect(await plain.migrationStatus()).toMatchObject({
       currentVersion: 3,
       requiredVersion: 3,
-      pending: [{ version: 4, name: "add_schedules" }],
+      pending: [
+        { version: 4, name: "add_schedules" },
+        { version: 5, name: "add_workflows" },
+      ],
       upToDate: true,
     });
     await expect(plain.listSchedules()).rejects.toBeInstanceOf(

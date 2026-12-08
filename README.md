@@ -44,6 +44,9 @@ belongs to, and it exists only if that transaction commits.
   timeouts, cancel/retry/prune, metrics, graceful shutdown.
 - ⏰ **Cron schedules.** Time-zone aware, with each tick enqueued once across
   every process and no leader election. See [Cron schedules](#recipes).
+- 🧭 **Durable workflows.** Multi-step functions whose steps are
+  checkpointed in Postgres: they survive crashes and deploys, sleep for days,
+  wait for signals and fan out to child workflows. See [Durable workflows](#durable-workflows).
 - 🪶 **Small.** Its runtime dependencies are `pg` and the zero-dependency
   [croner](https://github.com/Hexagon/croner) cron parser.
   [Effect](#effect) support is an optional subpath.
@@ -57,6 +60,7 @@ belongs to, and it exists only if that transaction commits.
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
 - [Recipes](#recipes)
+- [Durable workflows](#durable-workflows)
 - [Effect](#effect)
 - [How it works](#how-it-works)
 - [API reference](#api-reference)
@@ -467,6 +471,91 @@ upgrade Skiplane, regenerate them: new migrations get new version numbers and
 existing ones never change.
 </details>
 
+## Durable workflows
+
+A workflow is an async function whose steps are checkpointed. When a worker
+crashes, a deploy restarts it, or it sleeps for a week, the function runs again
+from the top and every finished step returns its stored result instead of
+running again. Workflows live in their own tables next to your jobs and share
+the same workers.
+
+```ts
+import { defineWorkflow, Skiplane } from "skiplane";
+
+const onboarding = defineWorkflow("user.onboarding", {
+  schema: z.object({ userId: z.string() }),
+  handler: async ({ input }, ctx) => {
+    const user = await ctx.step("load-user", () => db.users.find(input.userId));
+
+    await ctx.step("welcome-email", ({ idempotencyKey }) =>
+      mailer.send({ to: user.email, template: "welcome" }, { idempotencyKey }),
+    );
+
+    await ctx.sleep("wait-3-days", { delayMs: 3 * 24 * 60 * 60 * 1000 });
+
+    const answer = await ctx.waitForSignal<{ plan: string }>("pick-plan", "plan.chosen", {
+      timeoutMs: 7 * 24 * 60 * 60 * 1000,
+    });
+    if (!answer.received) {
+      await ctx.step("nudge", () => mailer.send({ to: user.email, template: "nudge" }));
+      return { plan: "free" };
+    }
+    return { plan: answer.payload.plan };
+  },
+});
+
+const skiplane = new Skiplane({ pool, jobs: [sendEmail], workflows: [onboarding] });
+
+const { id } = await skiplane.workflows.start(onboarding, { userId: "u_1" });
+await skiplane.workflows.signal(id, "plan.chosen", { plan: "pro" }); // e.g. from a webhook
+skiplane.work({ concurrency: 10 }); // runs jobs and workflows
+```
+
+**The rules.** Every `ctx` call takes a key that is unique within the run and
+means the same work every time; the key is how the stored result is found
+again, so reordering code between deploys is safe. Code outside steps re-runs
+on every turn, so keep side effects inside steps. Step results are stored as
+JSON (at most 256 KB) and you get the stored JSON back on the first run too,
+so a `Date` is a string every time unless you pass a step `schema` to decode it.
+
+| `ctx` method | |
+| --- | --- |
+| `step(key, fn, { maxAttempts?, backoff?, timeoutMs?, schema? })` | Runs `fn({ signal, attempt, idempotencyKey })` once and stores its result. Retries with backoff; short retries (under `inlineRetryMs`, default 1 s) run in place, longer ones park the workflow. Return `fail(reason)` to stop retrying. Once attempts run out it throws `WorkflowStepError`, which you can catch to compensate (a saga). |
+| `transaction(key, fn, options?)` | Like `step`, but `fn(client)` runs in a transaction that also writes the checkpoint: writes to this database happen exactly once. |
+| `sleep(key, { delayMs } \| { until })` | Durable timer. The workflow is parked and its worker slot freed. |
+| `waitForSignal(key, name, { schema?, timeoutMs? }?)` | Waits for `workflows.signal(id, name, payload)`. Signals sent earlier are buffered and consumed in order. With `timeoutMs` it resolves `{ received: false, timedOut: true }` when time runs out. |
+| `invokeWorkflow(key, workflow, input, options?)` | Starts a child workflow once and waits for its output. A failed or cancelled child throws `WorkflowStepError`. |
+| `all([...])` | Runs branches concurrently in one turn, e.g. a fan-out of `invokeWorkflow` calls. |
+
+`skiplane.workflows`:
+
+| Method | Returns | |
+| --- | --- | --- |
+| `start(workflow \| name, input, options?)` | `{ id, deduplicated }` | Options: `id` (your own UUID, started at most once ever), `dedupeKey` (one active run per key), `runAt`, `delayMs`, `priority`, `maxAttempts`, `client` (start inside your transaction). |
+| `signal(id, name, payload?, { dedupeKey?, client? }?)` | `{ delivered, deduplicated, woke }` | `dedupeKey` makes webhook redelivery harmless. Throws `WorkflowNotFoundError` for an unknown id; a finished run gets `delivered: false`. |
+| `get(id)` | `WorkflowRun \| null` | Status, decoded input and output, `lastError`, and the step journal. |
+| `waitForResult(id, { timeoutMs?, pollIntervalMs?, signal? }?)` | `WorkflowRun` | Resolves once it is completed, failed or cancelled. |
+| `cancel(id)` | `boolean` | Queued and waiting runs are cancelled at once; a running one at its next heartbeat (`ctx.signal` aborts with `WorkflowCancelledError`). Child workflows are cancelled too. |
+| `prune({ olderThanMs, statuses?, name?, batchSize? })` / `metrics(name?)` | | As for jobs. |
+
+Workflow options (`defineWorkflow(name, { … })`): `schema`, `output`,
+`maxAttempts` (consecutive failed turns before the run fails; progress resets
+it), `backoff`, `defaultStepOptions`, `inlineRetryMs`, `turnTimeoutMs`,
+`priority`. Restrict a worker with `work({ kinds, workflows })`: passing only
+one of them runs only that.
+
+Events: `workflowStarted`, `workflowStepCompleted`, `workflowStepFailed`,
+`workflowSuspended` (`{ wakeAt, waitingOn }`), `workflowCompleted`,
+`workflowFailed` (`{ willRetry }`), `workflowCancelled`, `workflowStalled`.
+
+**Guarantees.** Each step's result is committed before the workflow moves on,
+and every checkpoint write is fenced by the turn's lease, so a worker that lost
+its lease can't overwrite a newer one. A step whose function finished but
+whose checkpoint didn't commit (a crash in between) runs again: use
+`idempotencyKey` with external APIs, or `ctx.transaction` for writes to this
+database. Workflows need schema version 5 (`autoMigrate` applies it, or
+`npx skiplane migrate`); instances without workflows keep requiring version 3.
+
 ## Effect
 
 `skiplane/effect` is a first-class integration for **Effect v4**. `effect` is
@@ -562,7 +651,8 @@ With `autoMigrate: false` the schema is only read; see
 
 | Option | Default | |
 | --- | --- | --- |
-| `jobs` | **required** | Job definitions; names must be unique. |
+| `jobs` | `[]` | Job definitions; names must be unique. |
+| `workflows` | `[]` | Workflow definitions; see [Durable workflows](#durable-workflows). |
 | `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`. See [Cron schedules](#recipes). |
 | `pool` | – | Your `pg.Pool`. Skiplane never ends a pool you pass in. |
 | `connectionString` | `$POSTGRES_URL` ?? `$DATABASE_URL` | Used when `pool` is omitted. `close()` ends that pool. |
@@ -581,7 +671,8 @@ With `autoMigrate: false` the schema is only read; see
 | --- | --- | --- |
 | `enqueue(job \| name, payload, options?)` | `{ id, deduplicated }` | Options: `runAt`, `delayMs`, `priority`, `maxAttempts`, `dedupeKey`, `client`. |
 | `enqueueMany(job \| name, payloads, options?)` | `string[]` | One `INSERT`. Same options except `dedupeKey`. |
-| `work(options?)` | `Worker` | Options: `kinds`, `concurrency` (default 1), `pollIntervalMs`, `signal`. |
+| `work(options?)` | `Worker` | Options: `kinds`, `workflows`, `concurrency` (default 1, shared by jobs and workflows), `pollIntervalMs`, `signal`. |
+| `workflows` | `WorkflowClient` | `start`, `signal`, `get`, `waitForResult`, `cancel`, `prune`, `metrics`. See [Durable workflows](#durable-workflows). |
 | `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema. |
 | `cancel(id)` | `boolean` | `queued` becomes `cancelled`. |
 | `retry(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. |
@@ -626,6 +717,11 @@ is ignored rather than crashing the process.
 | `StalledJobError` | The job's lease expired before it finished. |
 | `JobFailedError` | The handler returned `fail(reason)`. |
 | `DuplicateJobError` | An insert conflicted and no active duplicate could be found. |
+| `WorkflowStepError` | A workflow step (or child workflow) failed for good (`.stepKey`, `.attempts`). |
+| `WorkflowCancelledError` | The `ctx.signal` reason when a running workflow is cancelled. |
+| `DuplicateStepKeyError` | Two `ctx` calls in one run used the same key. |
+| `WorkflowNotFoundError` | `workflows.signal` to an id that doesn't exist. |
+| `StepOutputError` | A step result or signal payload isn't JSON-serializable or exceeds 256 KB. |
 | `SchemaNotMigratedError` | `autoMigrate: false` and the schema is behind (`.currentVersion`, `.requiredVersion`). |
 
 ## Production checklist

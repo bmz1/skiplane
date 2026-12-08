@@ -9,14 +9,20 @@ export {
   type PayloadOf,
   retry,
 } from "./define-job.js";
+export { defineWorkflow } from "./define-workflow.js";
 export {
   DuplicateJobError,
+  DuplicateStepKeyError,
   JobFailedError,
   JobTimeoutError,
   LeaseLostError,
   PayloadValidationError,
   SchemaNotMigratedError,
   StalledJobError,
+  StepOutputError,
+  WorkflowCancelledError,
+  WorkflowNotFoundError,
+  WorkflowStepError,
 } from "./errors.js";
 export {
   type MigrationScript,
@@ -24,8 +30,13 @@ export {
   type MigrationStatus,
   migrationScripts,
 } from "./internal/migration-controller.js";
+export type { SignalResult } from "./internal/pg-workflow-store.js";
 export type { ScheduledRun } from "./internal/scheduler.js";
 export type { StandardSchemaV1 } from "./internal/standard-schema.js";
+export {
+  MAX_STEP_OUTPUT_BYTES,
+  type WorkflowEvents,
+} from "./internal/workflow-runner.js";
 export {
   type EnqueueOptions,
   type EnqueueResult,
@@ -50,3 +61,28 @@ export type {
   QueueMetrics,
   RetryResult,
 } from "./types.js";
+export type {
+  StartWorkflowOptions,
+  StartWorkflowResult,
+  WorkflowClient,
+  WorkflowMetrics,
+} from "./workflow-client.js";
+export type {
+  AnyWorkflowDefinition,
+  SignalWaitResult,
+  StepContext,
+  StepOptions,
+  WorkflowContext,
+  WorkflowDefinition,
+  WorkflowHandler,
+  WorkflowInputOf,
+  WorkflowOptions,
+  WorkflowOutputOf,
+  WorkflowPayloadOf,
+  WorkflowRun,
+  WorkflowRunOf,
+  WorkflowRunWithSteps,
+  WorkflowStatus,
+  WorkflowStep,
+  WorkflowStepKind,
+} from "./workflow-types.js";

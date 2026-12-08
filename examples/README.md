@@ -31,5 +31,8 @@ docker compose down
 
 - `basic`: two typed job kinds, `retry()`/`fail()` outcomes, batch and
   deduplicated enqueue, a worker with `await using`, events, metrics and prune.
+- `workflows`: a durable checkout workflow with a checkpointed charge, a
+  signal with a timeout, child workflows fanned out with `ctx.all`, a durable
+  sleep and a refund on failure (`npm run example:workflows`).
 
 Each example directory contains its own `README.md` with additional context.

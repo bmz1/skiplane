@@ -1,23 +1,28 @@
 import { performance } from "node:perf_hooks";
-
-import { isJobResult } from "../define-job.js";
 import type { AnyJobDefinition } from "../define-job.js";
+import { isJobResult } from "../define-job.js";
 import {
   JobFailedError,
   JobTimeoutError,
   LeaseLostError,
   StalledJobError,
+  WorkflowCancelledError,
 } from "../errors.js";
 import type { Backoff, Job } from "../types.js";
 import type { SafeEmitter } from "./emitter.js";
 import type { Notifier } from "./notifier.js";
 import { type JobRow, type Lease, PgQueueStore } from "./pg-store.js";
+import {
+  type ClaimedWorkflowRow,
+  PgWorkflowStore,
+} from "./pg-workflow-store.js";
 import type { ScheduledRun, Scheduler } from "./scheduler.js";
 import { clampInt, MAX_TIMER_MS, serializeError } from "./sql.js";
 import { validatePayload } from "./standard-schema.js";
 import { Wakeup } from "./wakeup.js";
+import type { WorkflowEvents, WorkflowRunner } from "./workflow-runner.js";
 
-export interface WorkerEvents {
+export interface WorkerEvents extends WorkflowEvents {
   jobStarted: { job: Job };
   jobCompleted: { job: Job; durationMs: number };
   jobFailed: {
@@ -49,9 +54,16 @@ export interface WorkerConfig {
   scheduler?: Scheduler;
   externalSignal?: AbortSignal;
   onStop?: () => void;
+  /** Workflow names this worker runs, sharing its slots with jobs. */
+  workflows?: {
+    store: PgWorkflowStore;
+    runner: WorkflowRunner;
+    names: readonly string[];
+  };
 }
 
 interface RunningJob {
+  type: "job" | "workflow";
   lease: Lease;
   abort: AbortController;
   /**
@@ -151,9 +163,23 @@ export class Worker implements AsyncDisposable {
         return;
       }
 
-      this.unsubscribe = config.notifier?.subscribe(this.kindSet, () =>
-        this.wakeup.notify(),
-      );
+      const unsubscribes = [
+        config.kinds.length > 0
+          ? config.notifier?.subscribe(config.store.channel, this.kindSet, () =>
+              this.wakeup.notify(),
+            )
+          : undefined,
+        config.workflows && config.workflows.names.length > 0
+          ? config.notifier?.subscribe(
+              config.workflows.store.channel,
+              new Set(config.workflows.names),
+              () => this.wakeup.notify(),
+            )
+          : undefined,
+      ];
+      this.unsubscribe = () => {
+        for (const unsubscribe of unsubscribes) unsubscribe?.();
+      };
       this.heartbeat = setInterval(
         () => void this.renewLeases(),
         Math.min(MAX_TIMER_MS, Math.max(10, Math.floor(config.leaseMs / 3))),
@@ -172,28 +198,56 @@ export class Worker implements AsyncDisposable {
             await this.idle();
             continue;
           }
-          const claimedAt = performance.now();
-          const rows = await config.store.claim(
-            config.kinds,
-            free,
-            config.leaseMs,
-          );
-          if (this.signal.aborted) {
-            // stop() fired while claim() was in flight: hand jobs back unstarted.
-            await Promise.allSettled(
-              rows.map((row) =>
-                config.store.reschedule(
-                  { id: row.id, token: row.locked_by as string },
-                  { delayMs: 0, lastError: null, countAttempt: false },
-                ),
-              ),
+          let claimed = 0;
+          if (config.kinds.length > 0) {
+            const claimedAt = performance.now();
+            const rows = await config.store.claim(
+              config.kinds,
+              free,
+              config.leaseMs,
             );
-            break;
+            if (this.signal.aborted) {
+              // stop() fired while claim() was in flight: hand jobs back unstarted.
+              await Promise.allSettled(
+                rows.map((row) =>
+                  config.store.reschedule(
+                    { id: row.id, token: row.locked_by as string },
+                    { delayMs: 0, lastError: null, countAttempt: false },
+                  ),
+                ),
+              );
+              break;
+            }
+            for (const row of rows) {
+              this.launch(row, claimedAt + config.leaseMs);
+            }
+            claimed += rows.length;
           }
-          for (const row of rows) {
-            this.launch(row, claimedAt + config.leaseMs);
+          const workflows = config.workflows;
+          if (workflows && workflows.names.length > 0 && claimed < free) {
+            const claimedAt = performance.now();
+            const rows = await workflows.store.claim(
+              workflows.names,
+              free - claimed,
+              config.leaseMs,
+            );
+            if (this.signal.aborted) {
+              await Promise.allSettled(
+                rows.map((row) =>
+                  workflows.store.requeue({
+                    id: row.id,
+                    token: row.locked_by as string,
+                  }),
+                ),
+              );
+              break;
+            }
+            for (const row of rows) {
+              this.launchWorkflow(row, claimedAt + config.leaseMs);
+            }
+            claimed += rows.length;
           }
-          if (rows.length < free) {
+          if (claimed < free) {
             await this.idle();
           }
         } catch (error) {
@@ -245,7 +299,8 @@ export class Worker implements AsyncDisposable {
       return;
     }
     this.lastReapAt = now;
-    while (!this.signal.aborted) {
+    await this.reapWorkflows();
+    while (!this.signal.aborted && this.config.kinds.length > 0) {
       const rows = await this.config.store.reapStalled(
         this.config.kinds,
         REAP_BATCH_SIZE,
@@ -283,6 +338,35 @@ export class Worker implements AsyncDisposable {
     }
   }
 
+  private async reapWorkflows(): Promise<void> {
+    const workflows = this.config.workflows;
+    if (!workflows || workflows.names.length === 0) {
+      return;
+    }
+    while (!this.signal.aborted) {
+      const rows = await workflows.store.reapStalled(
+        workflows.names,
+        REAP_BATCH_SIZE,
+      );
+      for (const row of rows) {
+        const workflow = PgWorkflowStore.toRun(row);
+        const willRetry = row.status === "queued";
+        this.config.events.emit("workflowStalled", { workflow, willRetry });
+        if (!willRetry) {
+          this.config.events.emit("workflowFailed", {
+            workflow,
+            error: new StalledJobError(row.last_error ?? "Workflow stalled"),
+            willRetry: false,
+            inputDecoded: false,
+          });
+        }
+      }
+      if (rows.length < REAP_BATCH_SIZE) {
+        break;
+      }
+    }
+  }
+
   private async renewLeases(): Promise<void> {
     // A slow renewal must not pile up behind the next tick.
     if (this.renewing) {
@@ -295,10 +379,36 @@ export class Worker implements AsyncDisposable {
     this.renewing = true;
     const sentAt = performance.now();
     try {
-      const held = await this.config.store.extendLeases(
-        snapshot.map((job) => job.lease),
-        this.config.leaseMs,
-      );
+      const jobs = snapshot.filter((job) => job.type === "job");
+      const flows = snapshot.filter((job) => job.type === "workflow");
+      const held =
+        jobs.length > 0
+          ? await this.config.store.extendLeases(
+              jobs.map((job) => job.lease),
+              this.config.leaseMs,
+            )
+          : new Set<string>();
+      if (flows.length > 0 && this.config.workflows) {
+        const renewed = await this.config.workflows.store.extendLeases(
+          flows.map((job) => job.lease),
+          this.config.leaseMs,
+        );
+        for (const id of renewed.held) {
+          held.add(id);
+        }
+        for (const job of flows) {
+          if (
+            renewed.cancelled.has(job.lease.id) &&
+            !job.abort.signal.aborted
+          ) {
+            job.abort.abort(
+              new WorkflowCancelledError(
+                `Workflow ${job.lease.id} was cancelled`,
+              ),
+            );
+          }
+        }
+      }
       for (const job of snapshot) {
         if (held.has(job.lease.id)) {
           job.leaseExpiresAt = sentAt + this.config.leaseMs;
@@ -328,8 +438,37 @@ export class Worker implements AsyncDisposable {
     }
   }
 
+  private launchWorkflow(
+    row: ClaimedWorkflowRow,
+    leaseExpiresAt: number,
+  ): void {
+    const runner = this.config.workflows?.runner;
+    if (!runner) {
+      return;
+    }
+    const entry = {
+      type: "workflow",
+      lease: { id: row.id, token: row.locked_by as string },
+      abort: new AbortController(),
+      leaseExpiresAt,
+    } as RunningJob;
+    this.running.set(row.id, entry);
+    entry.promise = runner
+      .process(row, entry, this.signal)
+      .catch((error: unknown) => {
+        // Persisting the turn failed (e.g. DB down). The lease expires and the
+        // reaper re-queues the workflow; finished steps stay checkpointed.
+        this.config.events.emit("error", { error });
+      })
+      .finally(() => {
+        this.running.delete(row.id);
+        this.wakeup.notify();
+      });
+  }
+
   private launch(row: JobRow, leaseExpiresAt: number): void {
     const entry = {
+      type: "job",
       lease: { id: row.id, token: row.locked_by as string },
       abort: new AbortController(),
       leaseExpiresAt,
