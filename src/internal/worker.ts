@@ -12,6 +12,7 @@ import type { Backoff, Job } from "../types.js";
 import type { SafeEmitter } from "./emitter.js";
 import type { Notifier } from "./notifier.js";
 import { type JobRow, type Lease, PgQueueStore } from "./pg-store.js";
+import type { ScheduledRun, Scheduler } from "./scheduler.js";
 import { clampInt, MAX_TIMER_MS, serializeError } from "./sql.js";
 import { validatePayload } from "./standard-schema.js";
 import { Wakeup } from "./wakeup.js";
@@ -28,6 +29,8 @@ export interface WorkerEvents {
   };
   jobRetried: { job: Job; delayMs: number; reason: string | null };
   jobStalled: { job: Job; willRetry: boolean };
+  /** A schedule's tick was enqueued (`jobId` is null if `overlap: "skip"` skipped it). */
+  scheduleTicked: ScheduledRun;
   error: { error: unknown };
 }
 
@@ -42,6 +45,8 @@ export interface WorkerConfig {
   ensureReady: () => Promise<void>;
   events: SafeEmitter<WorkerEvents>;
   notifier?: Notifier;
+  /** Ticks this instance's schedules from the poll loop. */
+  scheduler?: Scheduler;
   externalSignal?: AbortSignal;
   onStop?: () => void;
 }
@@ -158,12 +163,13 @@ export class Worker implements AsyncDisposable {
       while (!this.signal.aborted) {
         try {
           await this.reapIfDue();
+          await config.scheduler?.tickIfDue();
           if (this.signal.aborted) {
             break;
           }
           const free = config.concurrency - this.running.size;
           if (free <= 0) {
-            await this.wakeup.wait(config.pollIntervalMs, this.signal);
+            await this.idle();
             continue;
           }
           const claimedAt = performance.now();
@@ -188,7 +194,7 @@ export class Worker implements AsyncDisposable {
             this.launch(row, claimedAt + config.leaseMs);
           }
           if (rows.length < free) {
-            await this.wakeup.wait(config.pollIntervalMs, this.signal);
+            await this.idle();
           }
         } catch (error) {
           config.events.emit("error", { error });
@@ -220,6 +226,17 @@ export class Worker implements AsyncDisposable {
       clearInterval(this.heartbeat);
       config.onStop?.();
     }
+  }
+
+  /** Sleeps until notified, the poll interval, or the next schedule tick. */
+  private idle(): Promise<void> {
+    return this.wakeup.wait(
+      Math.min(
+        this.config.pollIntervalMs,
+        this.config.scheduler?.msUntilDue ?? Number.POSITIVE_INFINITY,
+      ),
+      this.signal,
+    );
   }
 
   private async reapIfDue(): Promise<void> {

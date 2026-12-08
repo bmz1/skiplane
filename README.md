@@ -42,7 +42,10 @@ belongs to, and it exists only if that transaction commits.
   (permanent), or throw (backoff with jitter).
 - 🧰 **Production features.** Priorities, dedupe keys, delays, batch enqueue,
   timeouts, cancel/retry/prune, metrics, graceful shutdown.
-- 🪶 **Small.** About 7 KB gzipped. Its only runtime dependency is `pg`.
+- ⏰ **Cron schedules.** Time-zone aware, with each tick enqueued once across
+  every process and no leader election. See [Cron schedules](#recipes).
+- 🪶 **Small.** Its runtime dependencies are `pg` and the zero-dependency
+  [croner](https://github.com/Hexagon/croner) cron parser.
   [Effect](#effect) support is an optional subpath.
 
 <br>
@@ -258,6 +261,62 @@ transaction.
 </details>
 
 <details>
+<summary><b>Cron schedules</b></summary>
+
+Declare schedules next to your jobs. Any running worker, in any process,
+enqueues each tick exactly once: no leader, no extra process, and it works
+behind PgBouncer.
+
+```ts
+const skiplane = new Skiplane({
+  pool,
+  jobs: [buildReport, cleanup],
+  schedules: [
+    {
+      name: "nightly-report",            // unique key in the schedules table
+      job: buildReport,
+      payload: { scope: "all" },         // typed and validated by the job's schema
+      cron: "0 3 * * *",
+      timezone: "Europe/Budapest",       // IANA zone, default "UTC"
+    },
+    { name: "cleanup", job: cleanup, cron: "*/15 * * * *", catchUp: "none", overlap: "skip" },
+  ],
+});
+skiplane.work({ concurrency: 4 }); // also ticks the schedules
+```
+
+- **Patterns** have 5 fields, or 6 with leading seconds, plus `@daily`,
+  `L`, `W` and `#`. They're parsed by [croner](https://github.com/Hexagon/croner).
+  Bad patterns and time zones throw in the constructor.
+- **DST:** a time that doesn't exist (spring forward) runs at the next valid
+  instant, and a repeated hour (fall back) runs once.
+- **`catchUp`** decides what happens to ticks missed while nothing was
+  running. `"latest"` (the default) runs the most recent one. `"none"` skips
+  them: a tick seen more than a minute late counts as missed. `"all"`
+  backfills every one, oldest first.
+- **`overlap: "skip"`** drops a tick while the previous run is still queued
+  or processing. It uses the active-only dedupe index, with the key
+  `skiplane:schedule:<name>`.
+- A job's `availableAt` is its tick, so a handler can tell which slot it is
+  running for. Every tick emits `scheduleTicked` with
+  `{ schedule, kind, scheduledFor, jobId }`, where `jobId` is `null` when
+  `overlap` skipped it.
+- **Deploys:** a changed `cron` or `timezone` restarts the schedule from the
+  next tick after now. Changing anything else keeps its position, so a
+  deploy neither skips nor repeats ticks. Schedules removed from code stay in
+  the table but are never ticked. `listSchedules()` marks them
+  `declared: false`, and `removeSchedule(name)` deletes them.
+- At runtime you can call `pauseSchedule(name)`, `resumeSchedule(name)`
+  (which skips ticks missed while paused) and `triggerSchedule(name)` (which
+  runs now without moving the schedule). These apply to every process, and
+  a pause survives redeploys.
+
+Schedules live in `<table>_schedules` (migration 4). Only instances that
+declare `schedules` require it, so `autoMigrate: false` apps that don't use
+them keep working on version 3.
+</details>
+
+<details>
 <summary><b>Deduplicate and debounce</b></summary>
 
 While a job with the same `kind` and `dedupeKey` is `queued` or
@@ -395,7 +454,7 @@ reads `POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
 ```sh
 npx skiplane migrate                 # apply pending migrations (runMigrations())
 npx skiplane status                  # current vs required version (--json)
-npx skiplane check                   # exit 1 if behind: a CI or deploy gate
+npx skiplane check                   # exit 1 if any migration is pending: a CI or deploy gate
 npx skiplane sql --out db/skiplane   # V1__create_jobs_table.sql, … for Flyway/Liquibase
 npx skiplane sql --after 2 | psql    # print SQL, one transaction per migration
 ```
@@ -485,6 +544,13 @@ result is discarded.
 example, if the process dies after the side effect but before the commit), so
 write idempotent handlers, using `job.id` as the idempotency key where it helps.
 
+**Schedules** are rows in `<table>_schedules`, each holding the next tick
+not yet enqueued (`next_run_at`). Workers lock due rows
+`FOR UPDATE SKIP LOCKED`, insert their jobs, and advance `next_run_at`, all in
+one transaction, so a tick is enqueued once however many processes run. "Due"
+is judged by the database clock, and a worker sleeps until the next tick
+(re-checking at least every minute).
+
 **Migrations** are versioned in `<table>_migrations` and serialized across
 processes with an advisory lock. Several replicas can boot at the same time.
 With `autoMigrate: false` the schema is only read; see
@@ -497,6 +563,7 @@ With `autoMigrate: false` the schema is only read; see
 | Option | Default | |
 | --- | --- | --- |
 | `jobs` | **required** | Job definitions; names must be unique. |
+| `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`. See [Cron schedules](#recipes). |
 | `pool` | – | Your `pg.Pool`. Skiplane never ends a pool you pass in. |
 | `connectionString` | `$POSTGRES_URL` ?? `$DATABASE_URL` | Used when `pool` is omitted. `close()` ends that pool. |
 | `tableName` | `"skiplane_jobs"` | A valid SQL identifier of at most 63 characters. |
@@ -520,6 +587,10 @@ With `autoMigrate: false` the schema is only read; see
 | `retry(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. |
 | `prune({ olderThanMs, statuses?, kind?, batchSize? })` | `number` | Statuses default to `completed` and `cancelled`. |
 | `metrics(kind?)` | `QueueMetrics` | Counts by status, `stalled`, `oldestQueuedAt`. One query. |
+| `listSchedules()` | `ScheduleInfo[]` | Every row in the schedules table, with `nextRunAt`, `lastRunAt`, `paused` and `declared`. |
+| `pauseSchedule(name)` / `resumeSchedule(name)` | `boolean` | Applies to all processes. Resuming continues from the next tick after now. |
+| `triggerSchedule(name, { client? }?)` | `{ id, deduplicated } \| null` | Enqueues a run now. It respects `overlap` and doesn't move the schedule. |
+| `removeSchedule(name)` | `boolean` | Deletes the row. A schedule that is still declared comes back when its instance next starts. |
 | `on / once / off(event, listener)` | `this` | See events below. |
 | `runMigrations()` | `void` | Idempotent. |
 | `migrationStatus()` | `MigrationStatus` | `{ currentVersion, requiredVersion, pending, upToDate }`. Read-only. |
@@ -537,6 +608,7 @@ Helpers: `retry()`, `fail()`, `exponentialBackoff({ baseMs, maxMs, jitter })`.
 | `jobCompleted` | `{ job, durationMs }` | The handler resolved and the result was stored. |
 | `jobFailed` | `{ job, error, willRetry, payloadDecoded }` | A throw, a timeout, `fail()`, an invalid payload or a stall with no attempts left. When `payloadDecoded` is `false` (the stored payload failed the schema), `job.payload` is the raw JSON and typed `unknown`. |
 | `jobRetried` | `{ job, delayMs, reason }` | A `retry()` result, or a job handed back on shutdown. |
+| `scheduleTicked` | `{ schedule, kind, scheduledFor, jobId }` | A schedule's tick was enqueued; `jobId` is `null` when `overlap: "skip"` skipped it. |
 | `jobStalled` | `{ job, willRetry }` | The reaper recovered a job whose lease expired. `job` is the stored row, so `job.payload` is undecoded (`unknown`). |
 | `error` | `{ error }` | A database error, a lost lease, or a listener that threw. |
 

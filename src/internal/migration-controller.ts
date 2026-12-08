@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { SchemaNotMigratedError } from "../errors.js";
+import { schedulesTableName } from "./scheduler.js";
 import {
   assertValidIdentifier,
   derivedIdentifier,
@@ -14,6 +15,11 @@ interface Migration {
 }
 
 export const DEFAULT_TABLE_NAME = "skiplane_jobs";
+
+/** Schema version the job queue itself needs. */
+export const CORE_SCHEMA_VERSION = 3;
+/** Schema version `schedules` need (the schedules table). */
+export const SCHEDULES_SCHEMA_VERSION = 4;
 
 export function resolveTableNames(options: {
   tableName?: string;
@@ -30,10 +36,14 @@ export function resolveTableNames(options: {
 export interface MigrationStatus {
   /** Highest applied version, `0` when the migrations table doesn't exist. */
   currentVersion: number;
-  /** Version this build of Skiplane needs. */
+  /**
+   * Version this instance needs: the job queue needs 3, `schedules` need 4.
+   * The CLI requires every migration this build ships.
+   */
   requiredVersion: number;
-  /** Migrations this build knows that are not applied yet, in order. */
+  /** Migrations this build ships that are not applied yet, in order. */
   pending: { version: number; name: string }[];
+  /** `currentVersion >= requiredVersion`; optional migrations may still be pending. */
   upToDate: boolean;
 }
 
@@ -97,6 +107,8 @@ function dedent(statement: string): string {
 export class MigrationController {
   private readonly migrationsTable: string;
   private readonly migrations: Migration[];
+  /** Version verification checks for; applying always goes to the latest. */
+  public readonly requiredVersion: number;
   private pending?: Promise<void>;
   private complete = false;
 
@@ -104,9 +116,11 @@ export class MigrationController {
     private readonly pool: Pool,
     tableName: string,
     migrationsTableName: string,
+    requiredVersion?: number,
   ) {
     this.migrationsTable = quoteIdentifier(migrationsTableName);
     this.migrations = buildMigrations(tableName);
+    this.requiredVersion = requiredVersion ?? this.latestId;
   }
 
   public get latestId(): number {
@@ -120,9 +134,9 @@ export class MigrationController {
       .map((m) => ({ version: m.id, name: m.name }));
     return {
       currentVersion,
-      requiredVersion: this.latestId,
+      requiredVersion: this.requiredVersion,
       pending,
-      upToDate: currentVersion >= this.latestId,
+      upToDate: currentVersion >= this.requiredVersion,
     };
   }
 
@@ -173,10 +187,10 @@ export class MigrationController {
 
   private async verify(): Promise<void> {
     const currentVersion = await this.currentVersion();
-    if (currentVersion < this.latestId) {
+    if (currentVersion < this.requiredVersion) {
       throw new SchemaNotMigratedError({
         currentVersion,
-        requiredVersion: this.latestId,
+        requiredVersion: this.requiredVersion,
         migrationsTable: this.migrationsTable,
       });
     }
@@ -258,6 +272,7 @@ export class MigrationController {
 
 function buildMigrations(tableName: string): Migration[] {
   const t = quoteIdentifier(tableName);
+  const s = quoteIdentifier(schedulesTableName(tableName));
   const idx = (suffix: string) =>
     quoteIdentifier(derivedIdentifier(tableName, suffix));
 
@@ -316,6 +331,31 @@ function buildMigrations(tableName: string): Migration[] {
           WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'processing')`,
         `CREATE INDEX ${idx("finished_idx")}
           ON ${t} (finished_at) WHERE status IN ('completed', 'failed', 'cancelled')`,
+      ],
+    },
+    // Only instances with `schedules` require it (SCHEDULES_SCHEMA_VERSION).
+    {
+      id: 4,
+      name: "add_schedules",
+      statements: [
+        `CREATE TABLE ${s} (
+          name TEXT PRIMARY KEY,
+          kind TEXT NOT NULL,
+          cron TEXT NOT NULL,
+          timezone TEXT NOT NULL,
+          payload JSONB NOT NULL,
+          priority INTEGER NOT NULL,
+          max_attempts INTEGER NOT NULL,
+          catch_up TEXT NOT NULL,
+          overlap TEXT NOT NULL,
+          paused BOOLEAN NOT NULL DEFAULT FALSE,
+          next_run_at TIMESTAMPTZ NOT NULL,
+          last_run_at TIMESTAMPTZ,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )`,
+        `CREATE INDEX ${idx("schedules_due_idx")}
+          ON ${s} (next_run_at) WHERE NOT paused`,
       ],
     },
   ];

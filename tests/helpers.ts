@@ -42,6 +42,7 @@ export function tableName(): string {
   const name = `jobs_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
   tables.add(name);
   tables.add(`${name}_migrations`);
+  tables.add(`${name}_schedules`);
   return name;
 }
 

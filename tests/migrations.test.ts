@@ -56,7 +56,7 @@ describe("migrations", () => {
     );
 
     await makeSkiplane({ jobs: [noop], tableName: table }).runMigrations();
-    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id = 3`);
+    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id >= 3`);
     await expect(app.enqueue(noop, undefined)).rejects.toThrow(
       /Migrations have not been run/,
     );
@@ -77,7 +77,7 @@ describe("migrations", () => {
     const { rows } = await testPool.query(
       `SELECT id FROM "${table}_migrations" ORDER BY id`,
     );
-    expect(rows.map((r) => r.id)).toEqual([1, 2, 3]);
+    expect(rows.map((r) => r.id)).toEqual([1, 2, 3, 4]);
   });
 
   it("rolls back a failed migration", async () => {
@@ -132,6 +132,7 @@ describe("migrations", () => {
         { version: 1, name: "create_jobs_table" },
         { version: 2, name: "add_job_lease" },
         { version: 3, name: "v2_kinds_priority_dedupe" },
+        { version: 4, name: "add_schedules" },
       ],
       upToDate: false,
     });
@@ -154,7 +155,7 @@ describe("migrations", () => {
     await auto.runMigrations();
     await app.verifyMigrations();
     expect(await app.migrationStatus()).toMatchObject({
-      currentVersion: 3,
+      currentVersion: 4,
       pending: [],
       upToDate: true,
     });
@@ -169,9 +170,10 @@ describe("migrations", () => {
       autoMigrate: false,
     });
     const scripts = migrationScripts({ tableName: table });
-    expect(scripts.map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(scripts.map((m) => m.version)).toEqual([1, 2, 3, 4]);
     expect(migrationScripts({ tableName: table, after: 2 })).toEqual([
       scripts[2],
+      scripts[3],
     ]);
 
     // Like Flyway: each script in its own transaction, as one multi-statement string.
@@ -182,7 +184,8 @@ describe("migrations", () => {
       currentVersion: 2,
     });
     await testPool.query(`BEGIN; ${scripts[2]?.sql} COMMIT;`);
-    await app.verifyMigrations();
+    await app.verifyMigrations(); // 4 (schedules) is optional for this app
+    await testPool.query(`BEGIN; ${scripts[3]?.sql} COMMIT;`);
     expect((await app.enqueue(noop, undefined)).deduplicated).toBe(false);
 
     // The runtime migrator agrees nothing is left to do.
@@ -232,7 +235,7 @@ describe("migrations", () => {
     const migrate = io();
     expect(await cli(["migrate", "--table", table], migrate.io)).toBe(0);
     expect(migrate.out.stdout).toBe(
-      "applied 2 add_job_lease\napplied 3 v2_kinds_priority_dedupe\nNow at version 3.\n",
+      "applied 2 add_job_lease\napplied 3 v2_kinds_priority_dedupe\napplied 4 add_schedules\nNow at version 4.\n",
     );
     expect(await cli(["check", "--table", table], io().io)).toBe(0);
 
