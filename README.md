@@ -80,8 +80,46 @@ journal table. Because they are all rows in your database:
 | "Do this every Monday at 08:00, Budapest time." | [**Schedule**](#cron-schedules) | Each tick is enqueued once across all processes, with no leader election. |
 | "Do these steps in order, over minutes or weeks, and pick up where you left off after a crash." | [**Workflow**](#durable-workflows) | A step whose result is checkpointed never runs again. Durable sleeps, signals and child workflows. |
 
+### Jobs or workflows?
+
+- **Use a job** for one unit of work that can safely run again from the
+  start: sending an email, resizing an image, calling a webhook. A retry runs
+  the whole handler again.
+- **Use a workflow** when the work has several steps that must not repeat once
+  they've succeeded, or when it waits on a sleep, a signal or a child
+  workflow. Each `ctx.step` is checkpointed, and a waiting workflow doesn't
+  hold a worker slot.
+- **Rule of thumb:** if retrying the whole thing is harmless, use a job. If a
+  retry would charge a card twice or redo hours of work, use a workflow.
+
 Most work should be jobs. Reach for a workflow when you would otherwise
 hand-roll a state machine out of several jobs and a status column.
+
+**Cron and workflows.** A schedule enqueues jobs; schedules that start
+workflows directly are planned for 2.4. Until then, schedule a small job that
+starts the workflow. Passing the job's id as the workflow id makes the start
+idempotent: if the job is retried, the workflow is still started only once.
+
+```ts
+const startMonthlyBilling = defineJob("billing.monthly.start", {
+  handler: async (job) => {
+    await skiplane.workflows.start(monthlyBilling, { month: job.availableAt.toISOString().slice(0, 7) }, {
+      id: job.id, // started at most once, however many times this job runs
+    });
+  },
+});
+
+const skiplane = new Skiplane({
+  pool,
+  jobs: [startMonthlyBilling],
+  workflows: [monthlyBilling],
+  schedules: [{ name: "monthly-billing", job: startMonthlyBilling, cron: "0 6 1 * *" }],
+});
+```
+
+A `dedupeKey` would not be enough here: it only blocks a second start while
+the first run is still active, so a retry after the workflow finished would
+start it again.
 
 ### When Skiplane is the wrong choice
 
@@ -128,6 +166,7 @@ core stays small enough to read in an afternoon:
 
 - [Install](#install)
 - [Quick start](#quick-start)
+- [Jobs or workflows?](#jobs-or-workflows)
 - [Jobs](#jobs)
 - [Cron schedules](#cron-schedules)
 - [Durable workflows](#durable-workflows)
