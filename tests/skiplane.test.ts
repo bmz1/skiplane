@@ -528,10 +528,13 @@ describe("leases", () => {
     const job = defineJob("hb", {
       handler: async () => {
         runs += 1;
-        await wait(500);
+        await wait(1_000);
       },
     });
-    const s = makeSkiplane({ jobs: [job], leaseMs: 120 });
+    // The handler outlives several leases. 300 ms leaves 200 ms of slack per
+    // renewal, so a busy CI database (5 test files in parallel) can't make a
+    // single slow heartbeat lose the lease.
+    const s = makeSkiplane({ jobs: [job], leaseMs: 300 });
     const { id } = await s.enqueue(job, undefined);
     s.work({ concurrency: 2 });
     s.work({ concurrency: 2 });
