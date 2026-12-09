@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * `npx skiplane <command>`: manage the schema without starting a queue.
+ * `npx skiplane <command>`: manage the schema, and inspect and operate on
+ * jobs, workflows and schedules, without starting a queue.
  * Exported as `run()` so tests can drive it without spawning a process.
  */
 import { mkdir, realpath, writeFile } from "node:fs/promises";
@@ -8,6 +9,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { Pool } from "pg";
 
+import { NOUNS, Ops, UsageError } from "./internal/cli-ops.js";
 import {
   MigrationController,
   migrationScripts,
@@ -16,20 +18,43 @@ import {
 
 const USAGE = `Usage: skiplane <command> [options]
 
-Commands:
-  sql       Print the migration SQL, or write one file per migration with --out
-  migrate   Apply pending migrations (same as runMigrations())
-  status    Show applied and required schema versions
-  check     Exit 1 if the schema is behind (for CI and deploy gates)
+Schema:
+  sql                            Print the migration SQL, or write one file per migration with --out
+  migrate                        Apply pending migrations (same as runMigrations())
+  status                         Show applied and required schema versions
+  check                          Exit 1 if the schema is behind (for CI and deploy gates)
+
+Inspect (read-only):
+  metrics                        Counts, stalled leases and queue lag per job kind and workflow
+  jobs [list]                    Newest first; filter with --kind, --status, --limit
+  jobs show <id>                 One job: payload, lease, last error
+  workflows [list]               Newest first; filter with --name, --status; shows what each waits on
+  workflows show <id>            One run: input, output, step journal, signals, children
+  schedules [list]               Cron schedules with their next and last tick
+
+Operate (the same calls as the API):
+  jobs retry <id>...             Re-queue failed or cancelled jobs, attempts reset (--delay <ms>)
+  jobs cancel <id>...            Cancel queued jobs
+  workflows cancel <id>...       Cancel runs and their children; a running one stops at its next heartbeat
+  workflows signal <id> <name>   Send a signal (--payload <json>, --dedupe-key <key>)
+  schedules pause <name>...      Stop ticking, for every process, until resumed
+  schedules resume <name>...     Resume from the next tick after now
+  schedules trigger <name>...    Enqueue a run now (honours overlap)
 
 Options:
   --table <name>              Jobs table (default: skiplane_jobs)
   --migrations-table <name>   Migrations table (default: <table>_migrations)
   --database-url <url>        Default: $POSTGRES_URL, then $DATABASE_URL
+  --kind <kind>               jobs, metrics: only this job kind (repeatable)
+  --name <name>               workflows, metrics: only this workflow name (repeatable)
+  --status <status>           list: only these statuses (repeatable or comma-separated)
+  --limit <n>                 list: at most n rows (default 20)
+  --json                      Machine-readable output
   --after <version>           sql: only migrations above this version
   --out <dir>                 sql: write Flyway-style V<n>__<name>.sql files
-  --json                      status: machine-readable output
   -h, --help
+
+Aliases: job, workflow, wf, schedule.
 `;
 
 export interface CliIo {
@@ -79,11 +104,27 @@ export async function run(
             ? migrate(c, io)
             : status(c, io, command === "check", values.json === true),
         );
-      default:
-        io.stderr(`Unknown command: ${command}\n\n${USAGE}`);
-        return 2;
+      case "metrics":
+        return await withPool(values["database-url"], io, (pool) =>
+          operate(pool, names, values, io, "metrics", undefined, []),
+        );
+      default: {
+        const noun = NOUNS[command];
+        if (noun === undefined) {
+          io.stderr(`Unknown command: ${command}\n\n${USAGE}`);
+          return 2;
+        }
+        const [, verb, ...args] = positionals;
+        return await withPool(values["database-url"], io, (pool) =>
+          operate(pool, names, values, io, noun, verb, args),
+        );
+      }
     }
   } catch (error) {
+    if (error instanceof UsageError) {
+      io.stderr(`${error.message}\n\n${USAGE}`);
+      return 2;
+    }
     io.stderr(`skiplane ${command}: ${(error as Error).message ?? error}\n`);
     return 1;
   }
@@ -100,6 +141,13 @@ function parse(argv: readonly string[]) {
       after: { type: "string" },
       out: { type: "string" },
       json: { type: "boolean" },
+      kind: { type: "string", multiple: true },
+      name: { type: "string", multiple: true },
+      status: { type: "string", multiple: true },
+      limit: { type: "string" },
+      delay: { type: "string" },
+      payload: { type: "string" },
+      "dedupe-key": { type: "string" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -140,11 +188,10 @@ async function sql(
   return 0;
 }
 
-async function withController(
+async function withPool(
   databaseUrl: string | undefined,
-  names: { tableName: string; migrationsTableName: string },
   io: CliIo,
-  fn: (controller: MigrationController) => Promise<number>,
+  fn: (pool: Pool) => Promise<number>,
 ): Promise<number> {
   const connectionString =
     databaseUrl ?? io.env.POSTGRES_URL ?? io.env.DATABASE_URL;
@@ -154,13 +201,41 @@ async function withController(
     );
     return 2;
   }
-  const pool = new Pool({ connectionString, max: 2 });
+  const pool = new Pool({ connectionString, max: 4 });
   try {
-    return await fn(
-      new MigrationController(pool, names.tableName, names.migrationsTableName),
-    );
+    return await fn(pool);
   } finally {
     await pool.end();
+  }
+}
+
+function withController(
+  databaseUrl: string | undefined,
+  names: { tableName: string; migrationsTableName: string },
+  io: CliIo,
+  fn: (controller: MigrationController) => Promise<number>,
+): Promise<number> {
+  return withPool(databaseUrl, io, (pool) =>
+    fn(
+      new MigrationController(pool, names.tableName, names.migrationsTableName),
+    ),
+  );
+}
+
+async function operate(
+  pool: Pool,
+  names: { tableName: string; migrationsTableName: string },
+  values: ReturnType<typeof parse>["values"],
+  io: CliIo,
+  noun: Parameters<Ops["run"]>[0],
+  verb: string | undefined,
+  args: readonly string[],
+): Promise<number> {
+  const ops = new Ops(pool, names, values, io);
+  try {
+    return await ops.run(noun, verb, args);
+  } finally {
+    await ops.close();
   }
 }
 

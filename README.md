@@ -66,8 +66,9 @@ journal table. Because they are all rows in your database:
   [Standard Schema](https://standardschema.dev) (Zod, Valibot, ArkType, Effect
   Schema). Enqueue, handlers, signals, events and results are type-checked, and
   bad payloads fail at the call site, not in a worker at 3 a.m.
-- **They're operable with SQL.** Plain tables you can query, back up and
-  migrate with your own tools (Flyway, Liquibase, or the bundled CLI).
+- **They're operable.** Plain tables you can query, back up and migrate with
+  your own tools (Flyway, Liquibase), plus a [CLI](#cli) to inspect, retry,
+  cancel and signal from a terminal or a runbook.
 - **They're cheap to run.** No extra service to deploy. Idle workers issue
   about four statements per second per process, and a 4 vCPU box drains about
   25,000 jobs per second ([benchmarks](./bench/README.md)).
@@ -95,9 +96,9 @@ journal table. Because they are all rows in your database:
 Most work should be jobs. Reach for a workflow when you would otherwise
 hand-roll a state machine out of several jobs and a status column.
 
-**Cron and workflows.** A schedule enqueues jobs; schedules that start
-workflows directly are planned for 2.4. Until then, schedule a small job that
-starts the workflow. Passing the job's id as the workflow id makes the start
+**Cron and workflows.** A schedule enqueues jobs; schedules can't start
+workflows directly yet. Until they can, schedule a small job that starts the
+workflow. Passing the job's id as the workflow id makes the start
 idempotent: if the job is retried, the workflow is still started only once.
 
 ```ts
@@ -172,6 +173,7 @@ core stays small enough to read in an afternoon:
 - [Durable workflows](#durable-workflows)
 - [Recipes](#recipes)
 - [Effect](#effect)
+- [CLI](#cli)
 - [How it works](#how-it-works)
 - [API reference](#api-reference)
 - [Production checklist](#production-checklist)
@@ -688,6 +690,39 @@ const signup = Effect.gen(function* () {
 | Lifecycle | `close()`, `stop()` | scoped: the layer owns the client, and `work()` is scoped |
 | `getJob` | `Job \| null` | `Option<Job>` |
 
+## CLI
+
+`npx skiplane` manages the schema (see
+[Running migrations yourself](#recipes)) and lets you look at and operate on
+a live queue from a terminal or a runbook, without writing SQL. It reads
+`POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
+`--table` / `--migrations-table` as the constructor. Every command takes
+`--json`.
+
+```sh
+npx skiplane metrics                          # counts, stalled leases and lag per job kind and workflow
+npx skiplane jobs --status failed --kind email.send --limit 50
+npx skiplane jobs show <id>                   # payload, lease, full last error
+npx skiplane workflows --status waiting       # with what each run waits on: signal, sleep, child
+npx skiplane workflows show <id>              # input, output, step journal, signals (buffered or consumed), children
+npx skiplane schedules                        # next and last tick, paused or not
+```
+
+Writes are explicit and go through the same methods as your code, so they
+behave identically (dedupe, NOTIFY, child cancellation):
+
+```sh
+npx skiplane jobs retry <id>... [--delay 60000]     # retry()
+npx skiplane jobs cancel <id>...                    # cancel()
+npx skiplane workflows cancel <id>...               # workflows.cancel()
+npx skiplane workflows signal <id> plan.chosen --payload '{"plan":"pro"}' [--dedupe-key k]
+npx skiplane schedules pause|resume|trigger <name>...
+```
+
+Exit codes: `0` success, `1` when a target wasn't found or wasn't in a state
+the action applies to (e.g. retrying a job that isn't failed), `2` for bad
+arguments.
+
 ## How it works
 
 Jobs live in one table, `skiplane_jobs` by default. Schedules and workflows
@@ -906,10 +941,11 @@ separate `tableName`s for hard isolation (separate indexes, separate
 <details>
 <summary><b>How do I see or edit jobs?</b></summary>
 
-They're plain tables, so use SQL. `getJob`, `cancel`, `retry`, `metrics`,
-`listSchedules()` and `workflows.get(id)` (which includes the step journal)
-cover the common cases from code. There's no bundled dashboard; see
-[Scope](#scope).
+From a terminal, `npx skiplane jobs`, `jobs show <id>`, `workflows show <id>`
+and `metrics` (see [CLI](#cli)). From code, `getJob`, `cancel`, `retry`,
+`metrics`, `listSchedules()` and `workflows.get(id)` (which includes the step
+journal). They're plain tables, so SQL works too. There's no bundled web
+dashboard; see [Scope](#scope).
 </details>
 
 <details>
