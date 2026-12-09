@@ -528,10 +528,13 @@ describe("leases", () => {
     const job = defineJob("hb", {
       handler: async () => {
         runs += 1;
-        await wait(500);
+        // Several leases long, so only heartbeats keep the job owned.
+        await wait(1_200);
       },
     });
-    const s = makeSkiplane({ jobs: [job], leaseMs: 120 });
+    // 120 ms leases expired during event-loop stalls on loaded CI runners
+    // (coverage on), letting the other worker re-claim the job.
+    const s = makeSkiplane({ jobs: [job], leaseMs: 300 });
     const { id } = await s.enqueue(job, undefined);
     s.work({ concurrency: 2 });
     s.work({ concurrency: 2 });
