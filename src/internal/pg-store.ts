@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 
 import { DuplicateJobError } from "../errors.js";
+import type { TraceCarrier } from "../telemetry.js";
 import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
 import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 
@@ -22,6 +23,8 @@ export interface JobRow {
   last_error: string | null;
   locked_until: Date | null;
   locked_by: string | null;
+  /** Present from schema version 6. */
+  trace_context?: TraceCarrier | null;
 }
 
 /**
@@ -42,6 +45,8 @@ export interface NewJob {
   dedupeKey: string | null;
   runAt: Date | null;
   delayMs: number;
+  /** Written only by a store created with `traceContext: true`. */
+  traceContext?: TraceCarrier | null;
 }
 
 interface Settle {
@@ -69,6 +74,8 @@ export class PgQueueStore {
   public constructor(
     private readonly pool: Pool,
     tableName: string,
+    /** Store `NewJob.traceContext` (needs schema version 6). */
+    private readonly traceContext = false,
   ) {
     this.table = quoteIdentifier(tableName);
     this.channel = derivedIdentifier(tableName, "skiplane");
@@ -85,18 +92,37 @@ export class PgQueueStore {
     client: Queryable = this.pool,
   ): Promise<{ ids: string[]; inserted: Set<string> }> {
     const ids = jobs.map(() => randomUUID());
+    const traced = this.traceContext;
+    const params: unknown[] = [
+      ids,
+      jobs.map((j) => j.kind),
+      jobs.map((j) => JSON.stringify(j.payload ?? null)),
+      jobs.map((j) => j.priority),
+      jobs.map((j) => j.maxAttempts),
+      jobs.map((j) => j.dedupeKey),
+      jobs.map((j) => j.runAt),
+      jobs.map((j) => j.delayMs),
+      this.channel,
+    ];
+    if (traced) {
+      params.push(
+        jobs.map((j) =>
+          j.traceContext ? JSON.stringify(j.traceContext) : null,
+        ),
+      );
+    }
     const result = await client.query<{ id: string }>(
       `WITH input AS (
          SELECT * FROM unnest(
            $1::uuid[], $2::text[], $3::text[], $4::int[], $5::int[],
-           $6::text[], $7::timestamptz[], $8::bigint[]
-         ) AS i(id, kind, payload, priority, max_attempts, dedupe_key, run_at, delay_ms)
+           $6::text[], $7::timestamptz[], $8::bigint[]${traced ? ", $10::text[]" : ""}
+         ) AS i(id, kind, payload, priority, max_attempts, dedupe_key, run_at, delay_ms${traced ? ", trace_context" : ""})
        ), ins AS (
          INSERT INTO ${this.table}
            (id, kind, payload, status, priority, attempts, max_attempts,
-            dedupe_key, available_at, created_at, updated_at)
+            dedupe_key, available_at, created_at, updated_at${traced ? ", trace_context" : ""})
          SELECT id, kind, payload::jsonb, 'queued', priority, 0, max_attempts, dedupe_key,
-                COALESCE(run_at, NOW() + delay_ms * INTERVAL '1 millisecond'), NOW(), NOW()
+                COALESCE(run_at, NOW() + delay_ms * INTERVAL '1 millisecond'), NOW(), NOW()${traced ? ", trace_context::jsonb" : ""}
          FROM input
          ON CONFLICT DO NOTHING
          RETURNING id, kind, available_at
@@ -107,17 +133,7 @@ export class PgQueueStore {
        SELECT ins.id
        FROM ins
        CROSS JOIN notified`,
-      [
-        ids,
-        jobs.map((j) => j.kind),
-        jobs.map((j) => JSON.stringify(j.payload ?? null)),
-        jobs.map((j) => j.priority),
-        jobs.map((j) => j.maxAttempts),
-        jobs.map((j) => j.dedupeKey),
-        jobs.map((j) => j.runAt),
-        jobs.map((j) => j.delayMs),
-        this.channel,
-      ],
+      params,
     );
     return { ids, inserted: new Set(result.rows.map((r) => r.id)) };
   }

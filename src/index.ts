@@ -50,6 +50,17 @@ export {
   type WorkOptions,
 } from "./skiplane.js";
 export type {
+  EnqueueInfo,
+  ProducerScope,
+  SkiplaneTelemetry,
+  StepInfo,
+  TelemetryAttributes,
+  TelemetryOutcome,
+  TelemetryResult,
+  TelemetryScope,
+  TraceCarrier,
+} from "./telemetry.js";
+export type {
   Backoff,
   FailResult,
   Job,

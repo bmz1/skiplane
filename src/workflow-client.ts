@@ -1,11 +1,14 @@
 import type {
+  NewWorkflow,
   PgWorkflowStore,
   SignalResult,
 } from "./internal/pg-workflow-store.js";
 import { PgWorkflowStore as Store } from "./internal/pg-workflow-store.js";
 import { clampInt, MAX_INT4, MAX_TIMER_MS, MIN_INT4 } from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
+import { traced } from "./internal/traced.js";
 import { encodeStepOutput } from "./internal/workflow-runner.js";
+import type { SkiplaneTelemetry } from "./telemetry.js";
 import type { Queryable } from "./types.js";
 import type {
   AnyWorkflowDefinition,
@@ -64,6 +67,7 @@ interface Deps {
   store: PgWorkflowStore;
   definitions: ReadonlyMap<string, AnyWorkflowDefinition>;
   defaultMaxAttempts: number;
+  telemetry?: SkiplaneTelemetry;
   ensureMigrations: () => Promise<void>;
   assertOpen: (operation: string) => void;
 }
@@ -126,6 +130,35 @@ export class WorkflowClient<const W extends readonly AnyWorkflowDefinition[]> {
       parentStepKey: null,
     };
     await this.deps.ensureMigrations();
+    const telemetry = this.deps.telemetry;
+    if (telemetry) {
+      return traced(
+        telemetry.enqueue({
+          type: "workflow",
+          name: definition.name,
+          operation: "start",
+          count: 1,
+        }),
+        (scope) =>
+          this.insertOne(
+            definition,
+            { ...row, traceContext: scope.carrier },
+            options,
+          ),
+        (result) => ({
+          outcome: result.deduplicated ? "deduplicated" : "completed",
+          attributes: { "skiplane.workflow.id": result.id },
+        }),
+      );
+    }
+    return this.insertOne(definition, row, options);
+  }
+
+  private async insertOne(
+    definition: AnyWorkflowDefinition,
+    row: NewWorkflow,
+    options: StartWorkflowOptions,
+  ): Promise<StartWorkflowResult> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const { ids, inserted } = await this.deps.store.insert(
         [row],
