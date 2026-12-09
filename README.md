@@ -556,6 +556,42 @@ whose checkpoint didn't commit (a crash in between) runs again: use
 database. Workflows need schema version 5 (`autoMigrate` applies it, or
 `npx skiplane migrate`); instances without workflows keep requiring version 3.
 
+### Jobs, workflows or schedules?
+
+They compose rather than compete: a **schedule** decides *when*, a **job** or a
+**workflow** decides *what*.
+
+- **Use a job** for one unit of work that can simply run again from the start:
+  send an email, resize an image, call a webhook. A job is one row and one
+  handler call; retries re-run the whole handler. Cheapest per run, so it's
+  the right default for high volume.
+- **Use a workflow** when the work has several side effects that must not
+  repeat when a later one fails, or when it has to *wait*: for a timer
+  (`ctx.sleep`), for something outside to happen (`waitForSignal`), or for
+  other workflows (`invokeWorkflow`). Each step is checkpointed, so a crash
+  or deploy resumes after the last finished step instead of starting over.
+  Rule of thumb: if you are tempted to chain jobs by enqueueing the next one
+  from a handler, or to store "which part is done" in your own table, it's a
+  workflow.
+- **Use a schedule** to run either on a cron. In 2.3 a schedule enqueues a
+  job; to run a workflow on a cron, schedule a small job that starts it. The
+  job's id makes the start exactly-once even if the job is retried:
+
+```ts
+const nightlyReport = defineWorkflow("report.nightly", { handler: async (_, ctx) => { /* steps */ } });
+
+const startNightlyReport = defineJob<null>("report.nightly.start", {
+  handler: (job) => skiplane.workflows.start(nightlyReport, null, { id: job.id }).then(() => {}),
+});
+
+const skiplane = new Skiplane({
+  pool,
+  jobs: [startNightlyReport],
+  workflows: [nightlyReport],
+  schedules: [{ name: "nightly-report", job: startNightlyReport, cron: "0 3 * * *" }],
+});
+```
+
 ## Effect
 
 `skiplane/effect` is a first-class integration for **Effect v4**. `effect` is
@@ -595,6 +631,39 @@ const signup = Effect.gen(function* () {
 | Tracing | events | each run is wrapped in a `skiplane.job <name>` span with id, kind and attempt |
 | Lifecycle | `close()`, `stop()` | scoped: the layer owns the client, and `work()` is scoped |
 | `getJob` | `Job \| null` | `Option<Job>` |
+
+## CLI
+
+`npx skiplane` manages the schema (see
+[Running migrations yourself](#recipes)) and lets you look at and operate on
+a live queue from a terminal or a runbook, without writing SQL. It reads
+`POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
+`--table` / `--migrations-table` as the constructor. Every command takes
+`--json`.
+
+```sh
+npx skiplane metrics                          # counts, stalled leases and lag per job kind and workflow
+npx skiplane jobs --status failed --kind email.send --limit 50
+npx skiplane jobs show <id>                   # payload, lease, full last error
+npx skiplane workflows --status waiting       # with what each run waits on: signal, sleep, child
+npx skiplane workflows show <id>              # input, output, step journal, signals (buffered or consumed), children
+npx skiplane schedules                        # next and last tick, paused or not
+```
+
+Writes are explicit and go through the same methods as your code, so they
+behave identically (dedupe, NOTIFY, child cancellation):
+
+```sh
+npx skiplane jobs retry <id>... [--delay 60000]     # retry()
+npx skiplane jobs cancel <id>...                    # cancel()
+npx skiplane workflows cancel <id>...               # workflows.cancel()
+npx skiplane workflows signal <id> plan.chosen --payload '{"plan":"pro"}' [--dedupe-key k]
+npx skiplane schedules pause|resume|trigger <name>...
+```
+
+Exit codes: `0` success, `1` when a target wasn't found or wasn't in a state
+the action applies to (e.g. retrying a job that isn't failed), `2` for bad
+arguments.
 
 ## How it works
 
@@ -795,8 +864,9 @@ separate `tableName`s for hard isolation (separate indexes, separate
 <details>
 <summary><b>How do I see or edit jobs?</b></summary>
 
-It's a plain table, so use SQL. `getJob`, `cancel`, `retry` and `metrics`
-cover the common cases from code.
+From a terminal, `npx skiplane jobs`, `jobs show <id>`, `workflows show <id>`
+and `metrics` (see [CLI](#cli)). From code, `getJob`, `cancel`, `retry` and
+`metrics`. It's a plain table, so SQL works too.
 </details>
 
 <details>
