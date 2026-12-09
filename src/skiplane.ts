@@ -7,6 +7,7 @@ import {
   type InputOf,
   type JobOf,
 } from "./define-job.js";
+import { isWorkflowDefinition } from "./define-workflow.js";
 import { DuplicateJobError } from "./errors.js";
 import { SafeEmitter } from "./internal/emitter.js";
 import {
@@ -15,9 +16,11 @@ import {
   type MigrationStatus,
   resolveTableNames,
   SCHEDULES_SCHEMA_VERSION,
+  WORKFLOWS_SCHEMA_VERSION,
 } from "./internal/migration-controller.js";
 import { Notifier } from "./internal/notifier.js";
 import { type NewJob, PgQueueStore } from "./internal/pg-store.js";
+import { PgWorkflowStore } from "./internal/pg-workflow-store.js";
 import {
   CATCH_UP_VALUES,
   type CatchUp,
@@ -40,6 +43,7 @@ import {
 } from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
+import { WorkflowRunner } from "./internal/workflow-runner.js";
 import type {
   Backoff,
   Job,
@@ -47,6 +51,8 @@ import type {
   Queryable,
   QueueMetrics,
 } from "./types.js";
+import { WorkflowClient } from "./workflow-client.js";
+import type { AnyWorkflowDefinition } from "./workflow-types.js";
 
 /**
  * Enqueue `job` on a cron schedule. Declared in code and upserted (by `name`)
@@ -109,9 +115,18 @@ export interface ScheduleInfo {
   declared: boolean;
 }
 
-export interface SkiplaneOptions<J extends readonly AnyJobDefinition[]> {
+export interface SkiplaneOptions<
+  J extends readonly AnyJobDefinition[],
+  W extends readonly AnyWorkflowDefinition[] = readonly [],
+> {
   /** Every job kind this instance can enqueue or run. Names must be unique. */
-  jobs: J;
+  jobs?: J;
+  /**
+   * Every durable workflow this instance can start or run. Names must be
+   * unique. Requires schema version 5 (applied by `autoMigrate`, or
+   * `npx skiplane migrate`).
+   */
+  workflows?: W;
   /**
    * Cron schedules, ticked by this instance's workers. Requires schema
    * version 4 (applied by `autoMigrate`, or `npx skiplane migrate`).
@@ -172,9 +187,20 @@ export interface EnqueueResult {
   deduplicated: boolean;
 }
 
-export interface WorkOptions<TName extends string = string> {
-  /** Kinds this worker runs. Default: all registered kinds. */
+export interface WorkOptions<
+  TName extends string = string,
+  TWorkflow extends string = string,
+> {
+  /**
+   * Job kinds this worker runs. Default: all registered kinds, unless only
+   * `workflows` is given.
+   */
   kinds?: readonly TName[];
+  /**
+   * Workflows this worker runs, sharing `concurrency` with its jobs. Default:
+   * all registered workflows, unless only `kinds` is given.
+   */
+  workflows?: readonly TWorkflow[];
   /** Jobs run in parallel by this worker. Default 1. */
   concurrency?: number;
   pollIntervalMs?: number;
@@ -189,6 +215,8 @@ export type { Worker };
 
 type Defs<J extends readonly AnyJobDefinition[]> = J[number];
 type Names<J extends readonly AnyJobDefinition[]> = Defs<J>["name"];
+type WorkflowNames<W extends readonly AnyWorkflowDefinition[]> =
+  W[number]["name"];
 
 type WithJob<E, TJob> = { [P in keyof E]: P extends "job" ? TJob : E[P] };
 
@@ -217,9 +245,20 @@ export type SkiplaneEvents<TJob extends Job> = {
  * await using worker = skiplane.work({ concurrency: 10 });
  * ```
  */
-export class Skiplane<const J extends readonly AnyJobDefinition[]>
-  implements AsyncDisposable
+export class Skiplane<
+  const J extends readonly AnyJobDefinition[] = readonly [],
+  const W extends readonly AnyWorkflowDefinition[] = readonly [],
+> implements AsyncDisposable
 {
+  /** Start, signal, inspect and cancel durable workflows. */
+  public readonly workflows: WorkflowClient<W>;
+  private readonly workflowStore: PgWorkflowStore;
+  private readonly workflowRunner: WorkflowRunner;
+  private readonly workflowDefinitions = new Map<
+    string,
+    AnyWorkflowDefinition
+  >();
+  private readonly workflowsMigrations: MigrationController;
   private readonly pool: Pool;
   private readonly ownsPool: boolean;
   private readonly store: PgQueueStore;
@@ -241,7 +280,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     pollIntervalMs: number;
   };
 
-  public constructor(options: SkiplaneOptions<J>) {
+  public constructor(options: SkiplaneOptions<J, W>) {
     const connectionString =
       options.connectionString ??
       process.env.POSTGRES_URL ??
@@ -257,11 +296,27 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       this.pool.on("error", (error) => this.events.emit("error", { error }));
     }
 
-    for (const definition of options.jobs) {
+    for (const definition of options.jobs ?? []) {
+      if (isWorkflowDefinition(definition)) {
+        throw new Error(
+          `"${(definition as { name: string }).name}" is a workflow: pass it in \`workflows\`, not \`jobs\`.`,
+        );
+      }
       if (this.definitions.has(definition.name)) {
         throw new Error(`Duplicate job name: ${definition.name}`);
       }
       this.definitions.set(definition.name, definition);
+    }
+    for (const definition of options.workflows ?? []) {
+      if (!isWorkflowDefinition(definition)) {
+        throw new Error(
+          `"${(definition as { name: string }).name}" is not a workflow: define it with defineWorkflow().`,
+        );
+      }
+      if (this.workflowDefinitions.has(definition.name)) {
+        throw new Error(`Duplicate workflow name: ${definition.name}`);
+      }
+      this.workflowDefinitions.set(definition.name, definition);
     }
 
     const { tableName, migrationsTableName } = resolveTableNames(options);
@@ -288,12 +343,41 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     this.store = new PgQueueStore(this.pool, tableName);
     this.schedulesTable = quoteIdentifier(schedulesTableName(tableName));
     const schedules = this.resolveSchedules(options.schedules ?? []);
+    const hasWorkflows = this.workflowDefinitions.size > 0;
     this.migrations = new MigrationController(
       this.pool,
       tableName,
       migrationsTableName,
-      schedules.length > 0 ? SCHEDULES_SCHEMA_VERSION : CORE_SCHEMA_VERSION,
+      hasWorkflows
+        ? WORKFLOWS_SCHEMA_VERSION
+        : schedules.length > 0
+          ? SCHEDULES_SCHEMA_VERSION
+          : CORE_SCHEMA_VERSION,
     );
+    this.workflowsMigrations = hasWorkflows
+      ? this.migrations
+      : new MigrationController(
+          this.pool,
+          tableName,
+          migrationsTableName,
+          WORKFLOWS_SCHEMA_VERSION,
+        );
+    this.workflowStore = new PgWorkflowStore(this.pool, tableName);
+    this.workflowRunner = new WorkflowRunner({
+      store: this.workflowStore,
+      definitions: this.workflowDefinitions,
+      defaultBackoff: this.settings.backoff,
+      defaultMaxAttempts: this.settings.defaultMaxAttempts,
+      events: this.events,
+    });
+    this.workflows = new WorkflowClient<W>({
+      store: this.workflowStore,
+      definitions: this.workflowDefinitions,
+      defaultMaxAttempts: this.settings.defaultMaxAttempts,
+      ensureMigrations: () =>
+        this.workflowsMigrations.ensure({ apply: this.settings.autoMigrate }),
+      assertOpen: (operation) => this.assertOpen(operation),
+    });
     this.schedulesMigrations =
       schedules.length > 0
         ? this.migrations
@@ -314,8 +398,12 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       );
     }
     if (options.listen ?? true) {
-      this.notifier = new Notifier(this.pool, this.store.channel, (error) =>
-        this.events.emit("error", { error }),
+      this.notifier = new Notifier(
+        this.pool,
+        hasWorkflows
+          ? [this.store.channel, this.workflowStore.channel]
+          : [this.store.channel],
+        (error) => this.events.emit("error", { error }),
       );
     }
   }
@@ -439,18 +527,29 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   }
 
   /** Starts a worker. Call several times for different kinds/concurrency. */
-  public work(options: WorkOptions<Names<J>> = {}): Worker {
+  public work(options: WorkOptions<Names<J>, WorkflowNames<W>> = {}): Worker {
     this.assertOpen("work");
-    const kinds: readonly string[] = options.kinds ?? [
-      ...this.definitions.keys(),
-    ];
+    const onlyWorkflows =
+      options.kinds === undefined && options.workflows !== undefined;
+    const onlyKinds =
+      options.workflows === undefined && options.kinds !== undefined;
+    const kinds: readonly string[] =
+      options.kinds ?? (onlyWorkflows ? [] : [...this.definitions.keys()]);
+    const workflowNames: readonly string[] =
+      options.workflows ??
+      (onlyKinds ? [] : [...this.workflowDefinitions.keys()]);
     for (const kind of kinds) {
       if (!this.definitions.has(kind)) {
         throw new Error(`Unknown job kind: ${kind}`);
       }
     }
-    if (kinds.length === 0) {
-      throw new Error("A worker needs at least one job kind.");
+    for (const name of workflowNames) {
+      if (!this.workflowDefinitions.has(name)) {
+        throw new Error(`Unknown workflow: ${name}`);
+      }
+    }
+    if (kinds.length === 0 && workflowNames.length === 0) {
+      throw new Error("A worker needs at least one job kind or workflow.");
     }
 
     const worker = new Worker({
@@ -471,6 +570,14 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       events: this.events,
       notifier: this.notifier,
       scheduler: this.scheduler,
+      workflows:
+        workflowNames.length > 0
+          ? {
+              store: this.workflowStore,
+              runner: this.workflowRunner,
+              names: workflowNames,
+            }
+          : undefined,
       externalSignal: options.signal,
       onStop: () => {
         this.workers.delete(worker);

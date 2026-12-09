@@ -201,11 +201,15 @@ describe("schedules", () => {
     await Promise.all(apps.map((app) => app.close()));
 
     const rows = await jobs(table);
-    const ticks = rows.map((r) => r.available_at.getTime());
+    // Use the tick times the schedulers reported: a job still running when
+    // close() stops its worker is handed back with available_at = NOW().
+    const ticks = runs.map((r) => r.scheduledFor.getTime());
     expect(new Set(ticks).size).toBe(ticks.length);
-    console.log(rows.map((r) => r.available_at.toISOString()));
     expect(ticks.every((t) => t % 1000 === 0)).toBe(true);
     expect(rows.length).toBe(runs.length);
+    expect(new Set(rows.map((r) => r.id))).toEqual(
+      new Set(runs.map((r) => r.jobId)),
+    );
     expect(rows[0]).toMatchObject({
       kind: "report",
       payload: { scope: "all" },
@@ -378,7 +382,10 @@ describe("schedules", () => {
     // A database migrated by 2.1 (version 3), with autoMigrate off.
     await makeSkiplane({ jobs: [noop], tableName: table }).runMigrations();
     await testPool.query(`DROP TABLE "${table}_schedules"`);
-    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id = 4`);
+    await testPool.query(
+      `DROP TABLE "${table}_wf_signals", "${table}_wf_steps", "${table}_workflows"`,
+    );
+    await testPool.query(`DELETE FROM "${table}_migrations" WHERE id >= 4`);
 
     const plain = makeSkiplane({
       jobs: [noop],
@@ -389,7 +396,10 @@ describe("schedules", () => {
     expect(await plain.migrationStatus()).toMatchObject({
       currentVersion: 3,
       requiredVersion: 3,
-      pending: [{ version: 4, name: "add_schedules" }],
+      pending: [
+        { version: 4, name: "add_schedules" },
+        { version: 5, name: "add_workflows" },
+      ],
       upToDate: true,
     });
     await expect(plain.listSchedules()).rejects.toBeInstanceOf(

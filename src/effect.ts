@@ -22,6 +22,7 @@ import {
   type JobDefinition,
   type JobOptions,
 } from "./define-job.js";
+import type { MigrationStatus } from "./internal/migration-controller.js";
 import {
   type EnqueueOptions,
   type EnqueueResult,
@@ -31,7 +32,6 @@ import {
   type Worker,
   type WorkOptions,
 } from "./skiplane.js";
-import type { MigrationStatus } from "./internal/migration-controller.js";
 import type { Job, JobResult, JobStatus, QueueMetrics } from "./types.js";
 
 export { exponentialBackoff, fail, retry } from "./define-job.js";
@@ -345,7 +345,7 @@ export const make = <const J extends readonly AnyEffectJob[]>(
           );
         }),
 
-      work: (opts?: Omit<WorkOptions<string>, "signal">) =>
+      work: (opts?: Omit<WorkOptions<string, never>, "workflows" | "signal">) =>
         Effect.acquireRelease(
           Effect.sync(() => client.work(opts)),
           (worker) => Effect.promise(() => worker.stop().catch(() => {})),

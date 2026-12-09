@@ -1,6 +1,7 @@
 import type { Pool } from "pg";
 
 import { SchemaNotMigratedError } from "../errors.js";
+import { workflowTableNames } from "./pg-workflow-store.js";
 import { schedulesTableName } from "./scheduler.js";
 import {
   assertValidIdentifier,
@@ -20,6 +21,8 @@ export const DEFAULT_TABLE_NAME = "skiplane_jobs";
 export const CORE_SCHEMA_VERSION = 3;
 /** Schema version `schedules` need (the schedules table). */
 export const SCHEDULES_SCHEMA_VERSION = 4;
+/** Schema version `workflows` need (workflow, step and signal tables). */
+export const WORKFLOWS_SCHEMA_VERSION = 5;
 
 export function resolveTableNames(options: {
   tableName?: string;
@@ -37,7 +40,8 @@ export interface MigrationStatus {
   /** Highest applied version, `0` when the migrations table doesn't exist. */
   currentVersion: number;
   /**
-   * Version this instance needs: the job queue needs 3, `schedules` need 4.
+   * Version this instance needs: the job queue needs 3, `schedules` need 4,
+   * `workflows` need 5.
    * The CLI requires every migration this build ships.
    */
   requiredVersion: number;
@@ -273,6 +277,10 @@ export class MigrationController {
 function buildMigrations(tableName: string): Migration[] {
   const t = quoteIdentifier(tableName);
   const s = quoteIdentifier(schedulesTableName(tableName));
+  const wfNames = workflowTableNames(tableName);
+  const w = quoteIdentifier(wfNames.workflows);
+  const ws = quoteIdentifier(wfNames.steps);
+  const wsig = quoteIdentifier(wfNames.signals);
   const idx = (suffix: string) =>
     quoteIdentifier(derivedIdentifier(tableName, suffix));
 
@@ -356,6 +364,84 @@ function buildMigrations(tableName: string): Migration[] {
         )`,
         `CREATE INDEX ${idx("schedules_due_idx")}
           ON ${s} (next_run_at) WHERE NOT paused`,
+      ],
+    },
+    // Only instances with `workflows` require it (WORKFLOWS_SCHEMA_VERSION).
+    // Separate tables: the job table, its indexes and JobStatus are untouched.
+    {
+      id: 5,
+      name: "add_workflows",
+      statements: [
+        `CREATE TABLE ${w} (
+          id UUID PRIMARY KEY,
+          name TEXT NOT NULL,
+          input JSONB NOT NULL,
+          output JSONB,
+          status TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 0,
+          dedupe_key TEXT,
+          generation INTEGER NOT NULL DEFAULT 1,
+          parent_id UUID REFERENCES ${w} (id) ON DELETE SET NULL,
+          parent_step_key TEXT,
+          cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+          available_at TIMESTAMPTZ,
+          locked_by UUID,
+          locked_until TIMESTAMPTZ,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL,
+          turns INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          started_at TIMESTAMPTZ,
+          finished_at TIMESTAMPTZ,
+          last_error TEXT
+        )`,
+        // Runnable: queued, or waiting with a deadline. Untimed waits
+        // (available_at IS NULL) stay out of the index entirely.
+        `CREATE INDEX ${idx("wf_claim_idx")}
+          ON ${w} (name, priority DESC, available_at, created_at)
+          WHERE status IN ('queued', 'waiting') AND available_at IS NOT NULL`,
+        `CREATE INDEX ${idx("wf_lease_idx")}
+          ON ${w} (locked_until) WHERE status = 'running'`,
+        `CREATE UNIQUE INDEX ${idx("wf_dedupe_idx")}
+          ON ${w} (name, dedupe_key)
+          WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running', 'waiting')`,
+        `CREATE INDEX ${idx("wf_finished_idx")}
+          ON ${w} (finished_at) WHERE status IN ('completed', 'failed', 'cancelled')`,
+        `CREATE INDEX ${idx("wf_parent_idx")}
+          ON ${w} (parent_id) WHERE parent_id IS NOT NULL`,
+        `CREATE TABLE ${ws} (
+          workflow_id UUID NOT NULL REFERENCES ${w} (id) ON DELETE CASCADE,
+          step_key TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          output JSONB,
+          error TEXT,
+          wake_at TIMESTAMPTZ,
+          signal_name TEXT,
+          child_id UUID,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          completed_at TIMESTAMPTZ,
+          PRIMARY KEY (workflow_id, step_key)
+        )`,
+        `CREATE TABLE ${wsig} (
+          id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          workflow_id UUID NOT NULL REFERENCES ${w} (id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          payload JSONB NOT NULL,
+          dedupe_key TEXT,
+          consumed_by TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          consumed_at TIMESTAMPTZ
+        )`,
+        // Full (not partial): also serves the cascade from a workflow delete.
+        `CREATE INDEX ${idx("wf_sig_idx")}
+          ON ${wsig} (workflow_id, name, id)`,
+        `CREATE UNIQUE INDEX ${idx("wf_sig_dedupe_idx")}
+          ON ${wsig} (workflow_id, name, dedupe_key)
+          WHERE dedupe_key IS NOT NULL`,
       ],
     },
   ];
