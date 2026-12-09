@@ -2,7 +2,10 @@
 
 # Skiplane
 
-**Typed background jobs on the Postgres you already run.**
+**Jobs, cron and durable workflows on the Postgres you already run.**
+
+One typed TypeScript library. No server, no Redis, no extensions: just tables
+in your database and workers in your process.
 
 [![npm](https://img.shields.io/npm/v/skiplane?color=0b7285)](https://www.npmjs.com/package/skiplane)
 [![CI](https://github.com/bmz1/skiplane/actions/workflows/ci.yml/badge.svg)](https://github.com/bmz1/skiplane/actions/workflows/ci.yml)
@@ -14,42 +17,109 @@
 
 ```ts
 const sendEmail = defineJob("email.send", {
-  schema: z.object({ to: z.email(), subject: z.string() }),
+  schema: z.object({ to: z.email(), template: z.string() }),
   handler: async (job, { signal }) => mailer.send(job.payload, { signal }),
 });
 
-const skiplane = new Skiplane({ pool, jobs: [sendEmail] });
+const onboarding = defineWorkflow("user.onboarding", {
+  schema: z.object({ email: z.email() }),
+  handler: async ({ input }, ctx) => {
+    await ctx.step("welcome", () => mailer.send({ to: input.email, template: "welcome" }));
+    await ctx.sleep("wait-3-days", { delayMs: 3 * 86_400_000 }); // survives deploys and crashes
+    await ctx.step("tips", () => mailer.send({ to: input.email, template: "tips" }));
+  },
+});
 
-await skiplane.enqueue("email.send", { to: "ada@example.com", subject: "Hi" }); // type-checked
-skiplane.work({ concurrency: 10 });                                             // picked up in milliseconds
+const skiplane = new Skiplane({
+  pool,
+  jobs: [sendEmail],
+  workflows: [onboarding],
+  schedules: [
+    { name: "weekly-digest", job: sendEmail, cron: "0 8 * * MON", payload: { to: "team@example.com", template: "digest" } },
+  ],
+});
+
+// Both commit or roll back with the rest of your transaction:
+await skiplane.enqueue(sendEmail, { to: "ada@example.com", template: "receipt" }, { client: tx });
+await skiplane.workflows.start(onboarding, { email: "ada@example.com" }, { client: tx });
+
+skiplane.work({ concurrency: 10 }); // one loop runs jobs, ticks schedules and drives workflows
 ```
 
-Skiplane is a job queue for Node.js that keeps everything in a single Postgres
-table. There is no Redis to run, no second system to back up, and no
-dual-write problem: enqueue a job **in the same transaction** as the data it
-belongs to, and it exists only if that transaction commits.
+## Why Skiplane
 
-- 🧾 **End-to-end types.** Define a job once. `enqueue` only accepts that job's
-  payload, and handlers, events and `getJob` are typed as a union you narrow on `kind`.
-- 🧪 **Bring your own schema.** Zod, Valibot, ArkType or Effect Schema, via
-  [Standard Schema](https://standardschema.dev). Bad payloads fail at the call
-  site, not in a worker at 3 a.m.
-- ⚡ **Instant pickup.** Workers wake on `LISTEN/NOTIFY` and fall back to
-  polling. Claims use `FOR UPDATE SKIP LOCKED` in batches.
-- 🛟 **Crash-safe.** Heartbeated leases, a stalled-job reaper and fenced writes
-  give at-least-once delivery that survives `kill -9`.
-- 🎛️ **Explicit outcomes.** Return `retry()` (doesn't use an attempt), `fail()`
-  (permanent), or throw (backoff with jitter).
-- 🧰 **Production features.** Priorities, dedupe keys, delays, batch enqueue,
-  timeouts, cancel/retry/prune, metrics, graceful shutdown.
-- ⏰ **Cron schedules.** Time-zone aware, with each tick enqueued once across
-  every process and no leader election. See [Cron schedules](#recipes).
-- 🧭 **Durable workflows.** Multi-step functions whose steps are
-  checkpointed in Postgres: they survive crashes and deploys, sleep for days,
-  wait for signals and fan out to child workflows. See [Durable workflows](#durable-workflows).
-- 🪶 **Small.** Its runtime dependencies are `pg` and the zero-dependency
-  [croner](https://github.com/Hexagon/croner) cron parser.
-  [Effect](#effect) support is an optional subpath.
+Most apps that need background work end up with a queue, a cron runner and,
+sooner or later, a way to run multi-step processes that outlive a request.
+That is usually three systems with three sets of semantics, and none of them
+can see your database transaction.
+
+Skiplane is **one primitive used three ways**: a row in your Postgres, claimed
+with `FOR UPDATE SKIP LOCKED`, held by a heartbeated lease, and written back
+with an update fenced by that lease. A job is one such row. A schedule is a row
+that enqueues jobs. A workflow is a row whose steps are checkpointed in a
+journal table. Because they are all rows in your database:
+
+- **They commit with your data.** Enqueue a job, start a workflow or signal it
+  in the same transaction as the write that caused it. Roll back, and it never
+  happened. There's no outbox to build and no dual write to get wrong.
+- **They're typed end to end.** Define a job or workflow once with any
+  [Standard Schema](https://standardschema.dev) (Zod, Valibot, ArkType, Effect
+  Schema). Enqueue, handlers, signals, events and results are type-checked, and
+  bad payloads fail at the call site, not in a worker at 3 a.m.
+- **They're operable with SQL.** Plain tables you can query, back up and
+  migrate with your own tools (Flyway, Liquibase, or the bundled CLI).
+- **They're cheap to run.** No extra service to deploy. Idle workers issue
+  about four statements per second per process, and a 4 vCPU box drains about
+  25,000 jobs per second ([benchmarks](./bench/README.md)).
+
+### Pick the smallest tool that fits
+
+| You need… | Use | Guarantee |
+| --- | --- | --- |
+| "Do this later, and retry if it fails." | [**Job**](#jobs) | At-least-once, with leases, backoff, priorities, dedupe keys and timeouts. |
+| "Do this every Monday at 08:00, Budapest time." | [**Schedule**](#cron-schedules) | Each tick is enqueued once across all processes, with no leader election. |
+| "Do these steps in order, over minutes or weeks, and pick up where you left off after a crash." | [**Workflow**](#durable-workflows) | A step whose result is checkpointed never runs again. Durable sleeps, signals and child workflows. |
+
+Most work should be jobs. Reach for a workflow when you would otherwise
+hand-roll a state machine out of several jobs and a status column.
+
+### When Skiplane is the wrong choice
+
+- **You aren't on Node.js and Postgres.** Skiplane is a TypeScript library, not
+  a service with SDKs for other languages.
+- **You want a hosted UI, push delivery to serverless functions, or a managed
+  control plane.** Look at Inngest, Trigger.dev or Hatchet.
+- **You're orchestrating many teams' services across databases or regions.**
+  Temporal is built for that, and is worth its operational cost there.
+- **The queue itself is your bottleneck at hundreds of thousands of jobs per
+  second.** Postgres queues trade peak throughput for transactional
+  simplicity. Use a log or a message broker.
+
+### Other Postgres-native options
+
+They're all good choices; which one fits depends on what you value most.
+
+| | Choose it when |
+| --- | --- |
+| [pg-boss](https://github.com/timgit/pg-boss) | You want the most established Postgres job queue for Node, with a broad feature set and a dashboard. |
+| [graphile-worker](https://github.com/graphile/worker) | You want a fast, minimal queue that you can also enqueue into from SQL and triggers. |
+| [DBOS](https://github.com/dbos-inc/dbos-transact-ts) | You want durable workflows first, with queues around them, and an optional commercial control plane. |
+| [Absurd](https://github.com/earendil-works/absurd) | You want durable tasks implemented in Postgres stored procedures, shared by SDKs in several languages. |
+| **Skiplane** | You want jobs, cron and workflows from one small library, typed end to end, committing inside your own transactions. |
+
+### Scope
+
+Skiplane stays a library. These are **out of scope on purpose**, so that the
+core stays small enough to read in an afternoon:
+
+- a server, an HTTP API, or push delivery to serverless functions;
+- a web dashboard in the core package (the tables are plain SQL; a separate
+  package may come later);
+- storage other than Postgres, and Postgres extensions;
+- SDKs for other languages;
+- a general-purpose pub/sub or event bus;
+- deterministic replay of whole functions, Temporal style. Steps are memoized
+  by key, and plain code between steps simply runs again.
 
 <br>
 
@@ -58,9 +128,10 @@ belongs to, and it exists only if that transaction commits.
 
 - [Install](#install)
 - [Quick start](#quick-start)
-- [Core concepts](#core-concepts)
-- [Recipes](#recipes)
+- [Jobs](#jobs)
+- [Cron schedules](#cron-schedules)
 - [Durable workflows](#durable-workflows)
+- [Recipes](#recipes)
 - [Effect](#effect)
 - [How it works](#how-it-works)
 - [API reference](#api-reference)
@@ -132,9 +203,9 @@ process.on("SIGTERM", async () => {
 The table and indexes are created on first use (`autoMigrate: true`). A
 runnable version is in [`examples/basic`](./examples/basic) (`npm run example:basic`).
 
-## Core concepts
+## Jobs
 
-### Jobs
+### Defining jobs
 
 A **job definition** pairs a unique name (its `kind`) with a handler and
 defaults. Every job row stores its `kind`, so one table holds every job type,
@@ -236,38 +307,10 @@ await skiplane.enqueue(remind, { at: "2026-12-24T18:00:00Z" }); // string
 > instead (for example a real `Date`), because it encodes through
 > `Schema.toCodecJson`.
 
-## Recipes
+## Cron schedules
 
-<details open>
-<summary><b>Transactional enqueue (outbox pattern)</b></summary>
-
-Pass the client of your transaction. The job, and the `NOTIFY` that wakes
-workers, become visible only on `COMMIT`. On `ROLLBACK`, nothing happened.
-
-```ts
-const client = await pool.connect();
-try {
-  await client.query("BEGIN");
-  const { rows } = await client.query("INSERT INTO users (email) VALUES ($1) RETURNING id", [email]);
-  await skiplane.enqueue(sendWelcomeEmail, { userId: rows[0].id, email }, { client });
-  await client.query("COMMIT");
-} catch (error) {
-  await client.query("ROLLBACK");
-  throw error;
-} finally {
-  client.release();
-}
-```
-
-`client` accepts anything with `pg`'s `query()` signature (a `PoolClient` or a
-`Client`). With an ORM, pass the underlying `node-postgres` client of its
-transaction.
-</details>
-
-<details>
-<summary><b>Cron schedules</b></summary>
-
-Declare schedules next to your jobs. Any running worker, in any process,
+A schedule enqueues a job on a cron pattern. Declare schedules next to your
+jobs. Any running worker, in any process,
 enqueues each tick exactly once: no leader, no extra process, and it works
 behind PgBouncer.
 
@@ -318,158 +361,6 @@ skiplane.work({ concurrency: 4 }); // also ticks the schedules
 Schedules live in `<table>_schedules` (migration 4). Only instances that
 declare `schedules` require it, so `autoMigrate: false` apps that don't use
 them keep working on version 3.
-</details>
-
-<details>
-<summary><b>Deduplicate and debounce</b></summary>
-
-While a job with the same `kind` and `dedupeKey` is `queued` or
-`processing`, `enqueue` returns that job's id instead of inserting a new one.
-Once it finishes, the key is free again.
-
-```ts
-// "Reindex this document soon"; many edits collapse into one job.
-const { id, deduplicated } = await skiplane.enqueue(
-  "search.reindex",
-  { docId },
-  { dedupeKey: `doc:${docId}`, delayMs: 5_000 },
-);
-```
-
-The uniqueness is enforced by a partial unique index, so it holds across
-processes and inside transactions.
-</details>
-
-<details>
-<summary><b>Rate-limited APIs</b></summary>
-
-```ts
-handler: async (job, { signal }) => {
-  const res = await callApi(job.payload, { signal });
-  if (res.status === 429) {
-    const retryAfter = Number(res.headers.get("retry-after") ?? 30);
-    return retry({ delayMs: retryAfter * 1000, reason: "429" }); // attempts untouched
-  }
-}
-```
-</details>
-
-<details>
-<summary><b>Scheduling, priorities and batches</b></summary>
-
-```ts
-await skiplane.enqueue(job, payload, { runAt: new Date("2027-01-01T00:00:00Z") });
-await skiplane.enqueue(job, payload, { delayMs: 15 * 60_000 }); // uses the database clock, so app/DB clock skew doesn't matter
-await skiplane.enqueue(job, payload, { priority: 100 });        // jump the line
-
-// One INSERT for any number of jobs of one kind:
-const ids = await skiplane.enqueueMany(sendWelcomeEmail, users.map((u) => ({ userId: u.id, email: u.email })));
-```
-
-Ordering is `priority DESC`, then `available_at`, then `created_at`.
-</details>
-
-<details>
-<summary><b>Recurring jobs (cron)</b></summary>
-
-Skiplane has no built-in scheduler. A dedupe key derived from the time slot
-makes any `setInterval` or external cron idempotent across replicas:
-
-```ts
-setInterval(async () => {
-  const hour = new Date().toISOString().slice(0, 13); // "2026-12-07T19"
-  await skiplane.enqueue("billing.sync", {}, { dedupeKey: hour });
-}, 60_000);
-```
-
-Note that the key is freed once the job finishes, so a replica that enqueues
-after the run has completed would run it again. For strict once-per-slot
-semantics, record completed slots in your own table.
-</details>
-
-<details>
-<summary><b>Cleanup</b></summary>
-
-Finished jobs stay in the table, which is useful for auditing and debugging,
-until you prune them. Pruning deletes in batches to avoid long locks.
-
-```ts
-await skiplane.prune({ olderThanMs: 7 * 86_400_000 });                      // completed + cancelled
-await skiplane.prune({ olderThanMs: 30 * 86_400_000, statuses: ["failed"] });
-```
-
-Or skip storage for high-volume jobs with `removeOnComplete: true`.
-</details>
-
-<details>
-<summary><b>Observability</b></summary>
-
-```ts
-skiplane
-  .on("jobCompleted", ({ job, durationMs }) => histogram.record(durationMs, { kind: job.kind }))
-  .on("jobFailed", ({ job, error, willRetry }) => !willRetry && alert(job, error))
-  .on("jobStalled", ({ job }) => log.warn("worker died mid-job", { id: job.id }))
-  .on("error", ({ error }) => log.error(error));
-
-setInterval(async () => {
-  const m = await skiplane.metrics();
-  gauge.set(m.statusCounts.queued);
-  gauge.set(m.oldestQueuedAt ? Date.now() - m.oldestQueuedAt.getTime() : 0); // queue lag
-}, 15_000);
-```
-</details>
-
-<details>
-<summary><b>Testing</b></summary>
-
-Use a real database (the repository's `docker-compose.yml` starts one) and a
-unique table per test file:
-
-```ts
-const skiplane = new Skiplane({
-  pool,
-  jobs: [sendWelcomeEmail],
-  tableName: `jobs_${randomUUID().replaceAll("-", "").slice(0, 16)}`,
-  pollIntervalMs: 20,
-  backoff: () => 0,
-});
-```
-
-To unit-test a handler, call `definition.handler(job, { signal })` directly.
-</details>
-
-<details>
-<summary><b>Running migrations yourself (Flyway, Liquibase, deploy step)</b></summary>
-
-Set `autoMigrate: false`. Skiplane then never changes the schema: it checks the
-version in `<table>_migrations` and throws `SchemaNotMigratedError` (with
-`currentVersion` and `requiredVersion`) if the database is behind. Call
-`verifyMigrations()` at boot to fail fast instead of on the first enqueue:
-
-```ts
-const skiplane = new Skiplane({ pool, jobs, autoMigrate: false });
-await skiplane.verifyMigrations(); // throws SchemaNotMigratedError if behind
-```
-
-Then apply migrations whichever way fits your pipeline. The `skiplane` CLI
-reads `POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
-`--table` / `--migrations-table` as the constructor:
-
-```sh
-npx skiplane migrate                 # apply pending migrations (runMigrations())
-npx skiplane status                  # current vs required version (--json)
-npx skiplane check                   # exit 1 if any migration is pending: a CI or deploy gate
-npx skiplane sql --out db/skiplane   # V1__create_jobs_table.sql, … for Flyway/Liquibase
-npx skiplane sql --after 2 | psql    # print SQL, one transaction per migration
-```
-
-The same SQL is available as `migrationScripts({ tableName?, migrationsTableName?, after? })`.
-Each script also records itself in `<table>_migrations`, so the runtime check
-and `runMigrations()` agree with whatever tool applied it. Scripts carry no
-`BEGIN`/`COMMIT`; Flyway and Liquibase wrap each in a transaction. When you
-upgrade Skiplane, regenerate them: new migrations get new version numbers and
-existing ones never change.
-</details>
 
 ## Durable workflows
 
@@ -556,10 +447,172 @@ whose checkpoint didn't commit (a crash in between) runs again: use
 database. Workflows need schema version 5 (`autoMigrate` applies it, or
 `npx skiplane migrate`); instances without workflows keep requiring version 3.
 
+## Recipes
+
+<details open>
+<summary><b>Transactional enqueue (outbox pattern)</b></summary>
+
+Pass the client of your transaction. The job, and the `NOTIFY` that wakes
+workers, become visible only on `COMMIT`. On `ROLLBACK`, nothing happened.
+
+```ts
+const client = await pool.connect();
+try {
+  await client.query("BEGIN");
+  const { rows } = await client.query("INSERT INTO users (email) VALUES ($1) RETURNING id", [email]);
+  await skiplane.enqueue(sendWelcomeEmail, { userId: rows[0].id, email }, { client });
+  await client.query("COMMIT");
+} catch (error) {
+  await client.query("ROLLBACK");
+  throw error;
+} finally {
+  client.release();
+}
+```
+
+`client` accepts anything with `pg`'s `query()` signature (a `PoolClient` or a
+`Client`). With an ORM, pass the underlying `node-postgres` client of its
+transaction.
+</details>
+
+<details>
+<summary><b>Deduplicate and debounce</b></summary>
+
+While a job with the same `kind` and `dedupeKey` is `queued` or
+`processing`, `enqueue` returns that job's id instead of inserting a new one.
+Once it finishes, the key is free again.
+
+```ts
+// "Reindex this document soon"; many edits collapse into one job.
+const { id, deduplicated } = await skiplane.enqueue(
+  "search.reindex",
+  { docId },
+  { dedupeKey: `doc:${docId}`, delayMs: 5_000 },
+);
+```
+
+The uniqueness is enforced by a partial unique index, so it holds across
+processes and inside transactions.
+</details>
+
+<details>
+<summary><b>Rate-limited APIs</b></summary>
+
+```ts
+handler: async (job, { signal }) => {
+  const res = await callApi(job.payload, { signal });
+  if (res.status === 429) {
+    const retryAfter = Number(res.headers.get("retry-after") ?? 30);
+    return retry({ delayMs: retryAfter * 1000, reason: "429" }); // attempts untouched
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>Delays, priorities and batches</b></summary>
+
+```ts
+await skiplane.enqueue(job, payload, { runAt: new Date("2027-01-01T00:00:00Z") });
+await skiplane.enqueue(job, payload, { delayMs: 15 * 60_000 }); // uses the database clock, so app/DB clock skew doesn't matter
+await skiplane.enqueue(job, payload, { priority: 100 });        // jump the line
+
+// One INSERT for any number of jobs of one kind:
+const ids = await skiplane.enqueueMany(sendWelcomeEmail, users.map((u) => ({ userId: u.id, email: u.email })));
+```
+
+Ordering is `priority DESC`, then `available_at`, then `created_at`.
+</details>
+
+<details>
+<summary><b>Cleanup</b></summary>
+
+Finished jobs stay in the table, which is useful for auditing and debugging,
+until you prune them. Pruning deletes in batches to avoid long locks.
+
+```ts
+await skiplane.prune({ olderThanMs: 7 * 86_400_000 });                      // completed + cancelled
+await skiplane.prune({ olderThanMs: 30 * 86_400_000, statuses: ["failed"] });
+```
+
+Or skip storage for high-volume jobs with `removeOnComplete: true`.
+</details>
+
+<details>
+<summary><b>Observability</b></summary>
+
+```ts
+skiplane
+  .on("jobCompleted", ({ job, durationMs }) => histogram.record(durationMs, { kind: job.kind }))
+  .on("jobFailed", ({ job, error, willRetry }) => !willRetry && alert(job, error))
+  .on("jobStalled", ({ job }) => log.warn("worker died mid-job", { id: job.id }))
+  .on("error", ({ error }) => log.error(error));
+
+setInterval(async () => {
+  const m = await skiplane.metrics();
+  gauge.set(m.statusCounts.queued);
+  gauge.set(m.oldestQueuedAt ? Date.now() - m.oldestQueuedAt.getTime() : 0); // queue lag
+}, 15_000);
+```
+</details>
+
+<details>
+<summary><b>Testing</b></summary>
+
+Use a real database (the repository's `docker-compose.yml` starts one) and a
+unique table per test file:
+
+```ts
+const skiplane = new Skiplane({
+  pool,
+  jobs: [sendWelcomeEmail],
+  tableName: `jobs_${randomUUID().replaceAll("-", "").slice(0, 16)}`,
+  pollIntervalMs: 20,
+  backoff: () => 0,
+});
+```
+
+To unit-test a handler, call `definition.handler(job, { signal })` directly.
+</details>
+
+<details>
+<summary><b>Running migrations yourself (Flyway, Liquibase, deploy step)</b></summary>
+
+Set `autoMigrate: false`. Skiplane then never changes the schema: it checks the
+version in `<table>_migrations` and throws `SchemaNotMigratedError` (with
+`currentVersion` and `requiredVersion`) if the database is behind. Call
+`verifyMigrations()` at boot to fail fast instead of on the first enqueue:
+
+```ts
+const skiplane = new Skiplane({ pool, jobs, autoMigrate: false });
+await skiplane.verifyMigrations(); // throws SchemaNotMigratedError if behind
+```
+
+Then apply migrations whichever way fits your pipeline. The `skiplane` CLI
+reads `POSTGRES_URL` / `DATABASE_URL` (or `--database-url`) and takes the same
+`--table` / `--migrations-table` as the constructor:
+
+```sh
+npx skiplane migrate                 # apply pending migrations (runMigrations())
+npx skiplane status                  # current vs required version (--json)
+npx skiplane check                   # exit 1 if any migration is pending: a CI or deploy gate
+npx skiplane sql --out db/skiplane   # V1__create_jobs_table.sql, … for Flyway/Liquibase
+npx skiplane sql --after 2 | psql    # print SQL, one transaction per migration
+```
+
+The same SQL is available as `migrationScripts({ tableName?, migrationsTableName?, after? })`.
+Each script also records itself in `<table>_migrations`, so the runtime check
+and `runMigrations()` agree with whatever tool applied it. Scripts carry no
+`BEGIN`/`COMMIT`; Flyway and Liquibase wrap each in a transaction. When you
+upgrade Skiplane, regenerate them: new migrations get new version numbers and
+existing ones never change.
+</details>
+
 ## Effect
 
 `skiplane/effect` is a first-class integration for **Effect v4**. `effect` is
-an optional peer dependency, and only this subpath imports it.
+an optional peer dependency, and only this subpath imports it. It covers jobs
+today; schedules and workflows are available from the Promise API only.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect";
@@ -598,7 +651,10 @@ const signup = Effect.gen(function* () {
 
 ## How it works
 
-Everything lives in one table, `skiplane_jobs` by default:
+Jobs live in one table, `skiplane_jobs` by default. Schedules and workflows
+get their own tables next to it (`<table>_schedules`, `<table>_workflows`,
+`<table>_wf_steps`, `<table>_wf_signals`). Migrations create them, but an
+instance that doesn't declare schedules or workflows never queries them.
 
 ```
 id · kind · payload (jsonb) · status · priority · attempts · max_attempts · dedupe_key
@@ -640,6 +696,15 @@ one transaction, so a tick is enqueued once however many processes run. "Due"
 is judged by the database clock, and a worker sleeps until the next tick
 (re-checking at least every minute).
 
+**Workflows** are claimed, leased, heartbeated and fenced exactly like jobs,
+from their own table, by the same worker loop. A turn replays the handler from
+the top with the step journal loaded in one query: finished steps return their
+stored result, and the first unfinished one runs and commits its checkpoint
+under the turn's lease. When the handler reaches a sleep, a signal it hasn't
+received yet or an unfinished child, the run is parked as `waiting` with a
+wake-up time and the worker slot is freed. Signals and finishing children wake
+their parent through the same `NOTIFY` connection.
+
 **Migrations** are versioned in `<table>_migrations` and serialized across
 processes with an advisory lock. Several replicas can boot at the same time.
 With `autoMigrate: false` the schema is only read; see
@@ -653,7 +718,7 @@ With `autoMigrate: false` the schema is only read; see
 | --- | --- | --- |
 | `jobs` | `[]` | Job definitions; names must be unique. |
 | `workflows` | `[]` | Workflow definitions; see [Durable workflows](#durable-workflows). |
-| `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`. See [Cron schedules](#recipes). |
+| `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`. See [Cron schedules](#cron-schedules). |
 | `pool` | – | Your `pg.Pool`. Skiplane never ends a pool you pass in. |
 | `connectionString` | `$POSTGRES_URL` ?? `$DATABASE_URL` | Used when `pool` is omitted. `close()` ends that pool. |
 | `tableName` | `"skiplane_jobs"` | A valid SQL identifier of at most 63 characters. |
@@ -777,11 +842,18 @@ to lower. Claims, leases and transactional enqueue all work in either mode.
 <details>
 <summary><b>How many jobs per second can it do?</b></summary>
 
-It depends on your Postgres, payload size and handler latency, so benchmark
-against your own setup. Each worker wake-up costs one claim statement for up
-to `concurrency` jobs, and each finished job costs one `UPDATE` (or `DELETE`).
-Keep `concurrency` matched to your pool size, and run more processes to scale
-out; `SKIP LOCKED` keeps them from contending.
+On a 4 vCPU VM with Postgres 16 on the same box, two worker processes drain
+about 25,000 no-op jobs per second, pick up new jobs in under a millisecond
+at p50, and `enqueueMany()` inserts about 95,000 jobs per second. Single
+`enqueue()` calls are bound by commit latency (about 3,800 per second with 32
+in flight). The numbers and the harness are in [`bench/`](./bench/README.md);
+run it against your own setup, because payload size, handler latency and
+your Postgres matter more than anything here.
+
+Each worker wake-up costs one claim statement for up to `concurrency` jobs,
+and finished jobs are settled in batches. Keep `concurrency` matched to your
+pool size and run more processes to scale out; `SKIP LOCKED` keeps them from
+contending.
 </details>
 
 <details>
@@ -795,18 +867,33 @@ separate `tableName`s for hard isolation (separate indexes, separate
 <details>
 <summary><b>How do I see or edit jobs?</b></summary>
 
-It's a plain table, so use SQL. `getJob`, `cancel`, `retry` and `metrics`
-cover the common cases from code.
+They're plain tables, so use SQL. `getJob`, `cancel`, `retry`, `metrics`,
+`listSchedules()` and `workflows.get(id)` (which includes the step journal)
+cover the common cases from code. There's no bundled dashboard; see
+[Scope](#scope).
 </details>
 
 <details>
-<summary><b>Why not BullMQ / pg-boss / graphile-worker?</b></summary>
+<summary><b>Isn't a queue, a scheduler and a workflow engine in one package too much?</b></summary>
 
-They are all good choices. Skiplane is for teams that want jobs in their own
-Postgres and enqueued in their own transactions, with type safety from
-definition to handler, in a small codebase they can read in an afternoon. If
-you need flows, repeatable-job management, a dashboard or very high
-throughput on Redis, look at those projects.
+It would be if they were three engines. They're one design: jobs and
+workflows are claimed, leased, heartbeated and fenced the same way, by the
+same worker loop and the same `LISTEN` connection, and a schedule is just a
+row that enqueues jobs. You pay for what you declare: an instance without
+`schedules` or `workflows` never queries their tables, with
+`autoMigrate: false` it doesn't even require them, and the job hot path is the
+same code either way. What Skiplane won't grow into is
+listed under [Scope](#scope).
+</details>
+
+<details>
+<summary><b>Why not BullMQ, pg-boss, graphile-worker or DBOS?</b></summary>
+
+They're all good choices; see [Other Postgres-native options](#other-postgres-native-options).
+BullMQ is the pick if you already run Redis and want its ecosystem. Skiplane
+is for teams that want background work in their own Postgres, committed in
+their own transactions, typed from definition to handler, in a codebase small
+enough to read in an afternoon.
 </details>
 
 ## Contributing
