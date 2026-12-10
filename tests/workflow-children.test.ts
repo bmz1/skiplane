@@ -302,7 +302,7 @@ describe("ctx.invokeJob", () => {
         .output,
     ).toMatch(/was cancelled/);
 
-    // Finished by a worker that doesn't resolve parents (pre-2.6): swept.
+    // Finished by a worker that doesn't resolve parents (pre-2.7): swept.
     const old = await s.workflows.start(wf, "later");
     const oldChild = await childOf(old.id);
     await testPool.query(

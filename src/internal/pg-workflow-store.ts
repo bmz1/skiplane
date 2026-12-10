@@ -796,7 +796,7 @@ export class PgWorkflowStore {
 
   /**
    * Resolves and wakes workflows whose child jobs finished without waking
-   * them (reaped after a crash, cancelled, or settled by a pre-2.6 worker).
+   * them (reaped after a crash, cancelled, or settled by a pre-2.7 worker).
    * Needs schema version 7.
    */
   public async sweepChildJobs(limit = 100): Promise<void> {

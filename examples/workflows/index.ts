@@ -1,4 +1,5 @@
 import {
+  defineJob,
   defineWorkflow,
   Skiplane,
   type StandardSchemaV1,
@@ -37,30 +38,39 @@ const ship = defineWorkflow("order.ship", {
     ),
 });
 
+// A plain job kind, run as a workflow step with ctx.invokeJob: it keeps its own
+// retries and could run on a separate worker pool. `output` types its result.
+const chargeCard = defineJob("payments.charge", {
+  schema: shape<{ orderId: string; amount: number }>(),
+  output: shape<{ chargeId: string }>(),
+  handler: async (job) => {
+    console.log(`[charge] charging ${job.payload.amount}`);
+    return { chargeId: `ch_${job.payload.orderId}` };
+  },
+});
+
 // The parent: charge, wait for a human approval, fan out shipments, refund on failure.
 const checkout = defineWorkflow("order.checkout", {
   schema: shape<{ orderId: string; items: string[]; amount: number }>(),
   handler: async ({ input }, ctx) => {
-    const charge = await ctx.step("charge", () => {
-      console.log(`[checkout] charging ${input.amount}`);
-      return { chargeId: `ch_${input.orderId}` };
+    const charge = await ctx.invokeJob("charge", chargeCard, {
+      orderId: input.orderId,
+      amount: input.amount,
     });
 
-    const approval = await ctx.waitForSignal<{ by: string }>(
-      "approval",
-      "approved",
-      {
-        timeoutMs: 10_000,
-      },
-    );
-    if (!approval.received) {
+    // The first branch to finish wins; the other's wait is cancelled.
+    const approval = await ctx.race("approval", {
+      approved: (c) => c.waitForSignal<{ by: string }>("approved", "approved"),
+      timeout: (c) => c.sleep("approval-deadline", { delayMs: 10_000 }),
+    });
+    if (approval.winner === "timeout") {
       await ctx.step("refund-unapproved", () =>
         console.log(`[checkout] refund ${charge.chargeId}`),
       );
       return { status: "refunded" as const };
     }
     // Code outside steps re-runs on every turn, so this line prints once per turn.
-    console.log(`[checkout] approved by ${approval.payload.by}`);
+    console.log(`[checkout] approved by ${approval.value.by}`);
 
     try {
       const tracking = await ctx.all(
@@ -85,6 +95,7 @@ const checkout = defineWorkflow("order.checkout", {
 
 const skiplane = new Skiplane({
   connectionString,
+  jobs: [chargeCard],
   workflows: [checkout, ship],
 });
 skiplane.on("workflowSuspended", ({ workflow, waitingOn }) =>

@@ -508,7 +508,7 @@ export class PgQueueStore {
 
   private async writeSettles(batch: readonly Settle[]): Promise<Set<string>> {
     // Only kinds with an `output` schema (schema version 7) produce outputs;
-    // without any, the statement is exactly the pre-2.6 one.
+    // without any, the statement is exactly the pre-2.7 one.
     const withOutput = batch.some((s) => s.output !== null);
     const params: unknown[] = [
       batch.map((s) => s.lease.id),

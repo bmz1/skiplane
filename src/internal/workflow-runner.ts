@@ -102,6 +102,8 @@ export interface WorkflowEntry {
 }
 
 const DEFAULT_STEP_ATTEMPTS = 3;
+/** Event-loop turns a turn must stay idle on its waits before it parks. */
+const QUIET_HOPS = 3;
 const DEFAULT_INLINE_RETRY_MS = 1_000;
 export const MAX_STEP_OUTPUT_BYTES = 256 * 1024;
 
@@ -454,6 +456,8 @@ class Turn {
   private active = 0;
   private ended = false;
   private checkScheduled = false;
+  /** Bumped whenever an op starts; quiescence must see it unchanged. */
+  private epoch = 0;
   private resolveQuiet!: () => void;
   private readonly claimedAt = performance.now();
   private readonly over = new AbortController();
@@ -572,12 +576,30 @@ class Turn {
       return;
     }
     this.checkScheduled = true;
-    setImmediate(() => {
-      this.checkScheduled = false;
-      if (!this.ended && this.active === 0 && this.waits.size > 0) {
-        this.resolveQuiet();
-      }
-    });
+    // Quiet for a few event-loop turns in a row, with no op started in
+    // between: code that yields to the event loop between two ctx calls
+    // (an Effect fiber yielding to its scheduler, a setImmediate) still gets
+    // to start its next op before the turn parks.
+    const epoch = this.epoch;
+    const hop = (left: number) =>
+      setImmediate(() => {
+        const quiet =
+          !this.ended &&
+          this.active === 0 &&
+          this.waits.size > 0 &&
+          this.epoch === epoch;
+        if (quiet && left > 1) {
+          hop(left - 1);
+          return;
+        }
+        this.checkScheduled = false;
+        if (quiet) {
+          this.resolveQuiet();
+        } else if (!this.ended && this.active === 0 && this.waits.size > 0) {
+          this.check();
+        }
+      });
+    hop(QUIET_HOPS);
   }
 
   /** Validates and claims `key` for this run, and attributes it to `scope`. */
@@ -611,6 +633,7 @@ class Turn {
       });
     }
     this.active += 1;
+    this.epoch += 1;
     let result: OpResult<T> | undefined;
     try {
       result = await body();
@@ -716,6 +739,7 @@ class Turn {
     );
     const startedAt = performance.now();
     this.active += 1;
+    this.epoch += 1;
     let row: StepRow;
     try {
       const recorded = this.owned(

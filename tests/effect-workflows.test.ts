@@ -237,4 +237,47 @@ describe("skiplane/effect workflows", () => {
       "cancelled",
     );
   });
+
+  it("keeps running sibling steps that yield to the scheduler while another branch waits", async () => {
+    const wf = SkiplaneEffect.defineWorkflow("siblings", {
+      schema: Schema.Void,
+      handler: (_run, ctx) =>
+        Effect.all(
+          [
+            ctx.waitForSignal("wait", "go"),
+            Effect.gen(function* () {
+              for (let i = 0; i < 10; i++) {
+                yield* ctx.step(`s${i}`, Effect.succeed(i));
+                yield* Effect.yieldNow;
+              }
+            }),
+          ],
+          { concurrency: "unbounded" },
+        ),
+    });
+    const workflows = [wf] as const;
+    class App extends Context.Service<
+      App,
+      SkiplaneEffect.SkiplaneService<readonly [], typeof workflows>
+    >()("test/App") {}
+    const live = SkiplaneEffect.layer(App, {
+      jobs: [],
+      workflows,
+      ...options(),
+    });
+    const parked = await Effect.gen(function* () {
+      const app = yield* App;
+      yield* app.work();
+      const { id } = yield* app.workflows.start(wf, undefined);
+      return yield* Effect.promise(() =>
+        waitFor(async () => {
+          const run = await app.client.workflows.get(id);
+          return run?.status === "waiting" && run;
+        }),
+      );
+    }).pipe(Effect.scoped, Effect.provide(live), Effect.runPromise);
+    // All ten steps ran in the first turn, before it parked on the signal.
+    expect(parked.steps).toHaveLength(11);
+    expect(parked.turns).toBe(1);
+  });
 });

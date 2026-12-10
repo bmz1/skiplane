@@ -63,6 +63,10 @@ export interface JobDetail {
   lastError: string | null;
   lockedBy: string | null;
   lockedUntil: Date | null;
+  /** Stored output (schema version 7, kinds with `output` and workflow children). */
+  output: unknown;
+  /** The workflow that started it with `ctx.invokeJob`. */
+  parentWorkflowId: string | null;
 }
 
 export interface WorkflowSummary {
@@ -325,6 +329,8 @@ function toJobDetail(row: JobRow): JobDetail {
     lastError: row.last_error,
     lockedBy: row.locked_by,
     lockedUntil: row.locked_until,
+    output: row.output ?? null,
+    parentWorkflowId: row.parent_workflow_id ?? null,
   };
 }
 

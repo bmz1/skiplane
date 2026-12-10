@@ -10,7 +10,7 @@ import { derivedIdentifier, quoteIdentifier } from "./sql.js";
  * The worker that settles a child does this in the same transaction (see
  * `PgQueueStore.settleChild`). Everything here is the fallback for children
  * finished some other way: reaped after a crash, cancelled, or settled by a
- * worker from before 2.6. It only reads columns every schema version has
+ * worker from before 2.7. It only reads columns every schema version has
  * (`output` through `to_jsonb`), so it works whatever the job table holds.
  *
  * Lock order is always job row, then workflow row; nothing that holds a
@@ -42,7 +42,7 @@ export function childJobActive(t: ChildJobTables, step = "s"): string {
 /**
  * Resolves the parent's waiting job steps (all of them, or `stepKey`) whose
  * child finished or no longer exists. A missing child counts as completed
- * without output: a pre-2.6 worker deleted it with `removeOnComplete`.
+ * without output: a pre-2.7 worker deleted it with `removeOnComplete`.
  * The caller must hold the parent's row lock. Returns how many it resolved.
  */
 export async function resolveChildJobSteps(
