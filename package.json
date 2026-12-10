@@ -1,7 +1,7 @@
 {
   "name": "skiplane",
   "version": "2.7.0",
-  "description": "Typed PostgreSQL job queue for Node.js: SKIP LOCKED, LISTEN/NOTIFY, leases, cron schedules, Standard Schema.",
+  "description": "Jobs, cron and durable workflows on the Postgres you already run. One typed TypeScript library: SKIP LOCKED, LISTEN/NOTIFY, leases, transactional enqueue, Standard Schema.",
   "type": "module",
   "exports": {
     ".": {
@@ -45,7 +45,9 @@
     "bench": "bench/suite.sh"
   },
   "keywords": [
+    "background jobs",
     "cron",
+    "durable execution",
     "effect",
     "job",
     "listen notify",
@@ -53,11 +55,13 @@
     "outbox",
     "postgres",
     "queue",
+    "scheduler",
     "skip locked",
     "standard-schema",
     "tracing",
     "typescript",
-    "worker"
+    "worker",
+    "workflow"
   ],
   "author": "bmz1",
   "license": "MIT",
