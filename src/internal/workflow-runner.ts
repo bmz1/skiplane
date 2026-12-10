@@ -119,6 +119,17 @@ class ControlSignal {
 
 const never = <T>(): Promise<T> => new Promise<T>(() => {});
 
+const turnSignals = new WeakMap<WorkflowContext, AbortSignal>();
+
+/**
+ * @internal Aborted when the turn that made `ctx` is over: parked, settled
+ * or interrupted. `skiplane/effect` interrupts the handler's fiber with it,
+ * so finalizers run instead of leaking a fiber parked on a wait.
+ */
+export function turnEndedSignal(ctx: WorkflowContext): AbortSignal {
+  return turnSignals.get(ctx) ?? new AbortController().signal;
+}
+
 export function encodeStepOutput(value: unknown): string {
   let encoded: string | undefined;
   try {
@@ -445,6 +456,7 @@ class Turn {
   private checkScheduled = false;
   private resolveQuiet!: () => void;
   private readonly claimedAt = performance.now();
+  private readonly over = new AbortController();
 
   public constructor(private readonly o: TurnOptions) {
     this.steps = new Map(o.steps.map((s) => [s.step_key, s]));
@@ -457,7 +469,7 @@ class Turn {
   /** The `ctx` for the handler (`scope` null) or for one `ctx.race` branch. */
   private makeCtx(scope: Scope | null): WorkflowContext {
     const o = this.o;
-    return {
+    const ctx: WorkflowContext = {
       workflowId: o.run.id,
       signal: o.abort.signal,
       step: (key, fn, options) =>
@@ -529,10 +541,13 @@ class Turn {
         branches: Record<string, (ctx: WorkflowContext) => Promise<unknown>>,
       ) => this.race(key, branches, scope)) as WorkflowContext["race"],
     };
+    turnSignals.set(ctx, this.over.signal);
+    return ctx;
   }
 
   public end(): void {
     this.ended = true;
+    this.over.abort();
   }
 
   private now(): number {
