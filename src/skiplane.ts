@@ -16,6 +16,7 @@ import {
   type MigrationStatus,
   resolveTableNames,
   SCHEDULES_SCHEMA_VERSION,
+  TELEMETRY_SCHEMA_VERSION,
   WORKFLOWS_SCHEMA_VERSION,
 } from "./internal/migration-controller.js";
 import { Notifier } from "./internal/notifier.js";
@@ -44,6 +45,8 @@ import {
 import { validatePayload } from "./internal/standard-schema.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import { WorkflowRunner } from "./internal/workflow-runner.js";
+import { traced } from "./internal/traced.js";
+import type { SkiplaneTelemetry } from "./telemetry.js";
 import type {
   Backoff,
   Job,
@@ -159,6 +162,13 @@ export interface SkiplaneOptions<
    * run. Disable behind PgBouncer in transaction mode. Default `true`.
    */
   listen?: boolean;
+  /**
+   * Traces and metrics for enqueues, job attempts, workflow turns and steps:
+   * `telemetry: openTelemetry()` from `skiplane/otel`. Trace context is
+   * stored with each job and workflow, so a handler's spans join the trace
+   * that enqueued it. Requires schema version 6. Default: off, at no cost.
+   */
+  telemetry?: SkiplaneTelemetry;
 }
 
 export interface EnqueueOptions {
@@ -269,6 +279,7 @@ export class Skiplane<
   private readonly schedulesMigrations: MigrationController;
   private readonly definitions = new Map<string, AnyJobDefinition>();
   private readonly events = new SafeEmitter<WorkerEvents>();
+  private readonly telemetry?: SkiplaneTelemetry;
   private readonly workers = new Set<Worker>();
   private closePromise?: Promise<void>;
   private closed = false;
@@ -340,7 +351,9 @@ export class Skiplane<
         MAX_TIMER_MS,
       ),
     };
-    this.store = new PgQueueStore(this.pool, tableName);
+    this.telemetry = options.telemetry;
+    const traced = this.telemetry !== undefined;
+    this.store = new PgQueueStore(this.pool, tableName, traced);
     this.schedulesTable = quoteIdentifier(schedulesTableName(tableName));
     const schedules = this.resolveSchedules(options.schedules ?? []);
     const hasWorkflows = this.workflowDefinitions.size > 0;
@@ -348,11 +361,13 @@ export class Skiplane<
       this.pool,
       tableName,
       migrationsTableName,
-      hasWorkflows
-        ? WORKFLOWS_SCHEMA_VERSION
-        : schedules.length > 0
-          ? SCHEDULES_SCHEMA_VERSION
-          : CORE_SCHEMA_VERSION,
+      traced
+        ? TELEMETRY_SCHEMA_VERSION
+        : hasWorkflows
+          ? WORKFLOWS_SCHEMA_VERSION
+          : schedules.length > 0
+            ? SCHEDULES_SCHEMA_VERSION
+            : CORE_SCHEMA_VERSION,
     );
     this.workflowsMigrations = hasWorkflows
       ? this.migrations
@@ -362,18 +377,20 @@ export class Skiplane<
           migrationsTableName,
           WORKFLOWS_SCHEMA_VERSION,
         );
-    this.workflowStore = new PgWorkflowStore(this.pool, tableName);
+    this.workflowStore = new PgWorkflowStore(this.pool, tableName, traced);
     this.workflowRunner = new WorkflowRunner({
       store: this.workflowStore,
       definitions: this.workflowDefinitions,
       defaultBackoff: this.settings.backoff,
       defaultMaxAttempts: this.settings.defaultMaxAttempts,
       events: this.events,
+      telemetry: this.telemetry,
     });
     this.workflows = new WorkflowClient<W>({
       store: this.workflowStore,
       definitions: this.workflowDefinitions,
       defaultMaxAttempts: this.settings.defaultMaxAttempts,
+      telemetry: this.telemetry,
       ensureMigrations: () =>
         this.workflowsMigrations.ensure({ apply: this.settings.autoMigrate }),
       assertOpen: (operation) => this.assertOpen(operation),
@@ -472,7 +489,34 @@ export class Skiplane<
     const definition = this.resolve(job);
     const row = await this.prepare(definition, payload, options);
     await this.ensureMigrations();
+    if (this.telemetry) {
+      return traced(
+        this.telemetry.enqueue({
+          type: "job",
+          name: definition.name,
+          operation: "enqueue",
+          count: 1,
+        }),
+        (scope) =>
+          this.insertOne(
+            definition,
+            { ...row, traceContext: scope.carrier },
+            options,
+          ),
+        (result) => ({
+          outcome: result.deduplicated ? "deduplicated" : "completed",
+          attributes: { "skiplane.job.id": result.id },
+        }),
+      );
+    }
+    return this.insertOne(definition, row, options);
+  }
 
+  private async insertOne(
+    definition: AnyJobDefinition,
+    row: NewJob,
+    options: EnqueueOptions,
+  ): Promise<EnqueueResult> {
     // A dedupe hit can race with the existing job finishing: try again.
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const { ids, inserted } = await this.store.insert([row], options.client);
@@ -522,6 +566,21 @@ export class Skiplane<
       payloads.map((payload) => this.prepare(definition, payload, options)),
     );
     await this.ensureMigrations();
+    if (this.telemetry) {
+      return traced(
+        this.telemetry.enqueue({
+          type: "job",
+          name: definition.name,
+          operation: "enqueueMany",
+          count: rows.length,
+        }),
+        async (scope) => {
+          for (const row of rows) row.traceContext = scope.carrier;
+          return (await this.store.insert(rows, options.client)).ids;
+        },
+        () => ({ outcome: "completed" }),
+      );
+    }
     const { ids } = await this.store.insert(rows, options.client);
     return ids;
   }
@@ -570,6 +629,7 @@ export class Skiplane<
       events: this.events,
       notifier: this.notifier,
       scheduler: this.scheduler,
+      telemetry: this.telemetry,
       workflows:
         workflowNames.length > 0
           ? {
@@ -764,20 +824,37 @@ export class Skiplane<
       return null;
     }
     const dedupeKey = row.overlap === "skip" ? overlapKey(row.name) : null;
-    const { ids, inserted } = await this.store.insert(
-      [
-        {
-          kind: row.kind,
-          payload: row.payload,
-          priority: row.priority,
-          maxAttempts: row.max_attempts,
-          dedupeKey,
-          runAt: null,
-          delayMs: 0,
-        },
-      ],
-      client,
-    );
+    const insert = (traceContext: NewJob["traceContext"]) =>
+      this.store.insert(
+        [
+          {
+            kind: row.kind,
+            payload: row.payload,
+            priority: row.priority,
+            maxAttempts: row.max_attempts,
+            dedupeKey,
+            runAt: null,
+            delayMs: 0,
+            traceContext,
+          },
+        ],
+        client,
+      );
+    const { ids, inserted } = this.telemetry
+      ? await traced(
+          this.telemetry.enqueue({
+            type: "job",
+            name: row.kind,
+            operation: "triggerSchedule",
+            count: 1,
+          }),
+          (scope) => insert(scope.carrier),
+          (result) => ({
+            outcome: result.inserted.size > 0 ? "completed" : "deduplicated",
+            attributes: { "skiplane.schedule.name": name },
+          }),
+        )
+      : await insert(null);
     const id = ids[0] as string;
     if (inserted.has(id) || dedupeKey === null) {
       return { id, deduplicated: false };

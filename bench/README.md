@@ -17,6 +17,12 @@ npx tsx bench/run.ts latency --rate 500 --src ../other-checkout/src          # c
 | `idle`    | Statements/s hitting Postgres from idle workers (`--workers-per-proc` `work()` calls per process) |
 
 Each run uses a fresh table and drops it afterwards. Handlers are no-ops unless `--handler-ms` is set.
+`SKIPLANE_BENCH_OTEL=1` turns on `openTelemetry()` with a real SDK (every span recorded, batched to a
+no-op exporter; metrics aggregated in memory) to measure instrumentation cost.
+
+OpenTelemetry cost (2026-12-09, same box, drain 50k × 3 runs each): main 19.7k jobs/s, this release
+with telemetry off 19.3k (noise), with telemetry on and every span sampled 16.0k (about −17%).
+`enqueue()` 3.7k/s with telemetry off or on.
 
 ## Results (2026-12-07)
 

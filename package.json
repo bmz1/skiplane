@@ -1,6 +1,6 @@
 {
   "name": "skiplane",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Jobs, cron and durable workflows on the Postgres you already run. One typed TypeScript library: SKIP LOCKED, LISTEN/NOTIFY, leases, transactional enqueue, Standard Schema.",
   "type": "module",
   "exports": {
@@ -11,6 +11,10 @@
     "./effect": {
       "types": "./dist/effect.d.ts",
       "default": "./dist/effect.js"
+    },
+    "./otel": {
+      "types": "./dist/otel.d.ts",
+      "default": "./dist/otel.js"
     },
     "./package.json": "./package.json"
   },
@@ -47,12 +51,14 @@
     "effect",
     "job",
     "listen notify",
+    "opentelemetry",
     "outbox",
     "postgres",
     "queue",
     "scheduler",
     "skip locked",
     "standard-schema",
+    "tracing",
     "typescript",
     "worker",
     "workflow"
@@ -73,15 +79,24 @@
     "pg": "^8.23.1"
   },
   "peerDependencies": {
+    "@opentelemetry/api": "^1.7.0",
     "effect": "^4.0.0"
   },
   "peerDependenciesMeta": {
+    "@opentelemetry/api": {
+      "optional": true
+    },
     "effect": {
       "optional": true
     }
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
+    "@opentelemetry/api": "~1.9.0",
+    "@opentelemetry/context-async-hooks": "^2.12.1",
+    "@opentelemetry/core": "^2.12.1",
+    "@opentelemetry/sdk-metrics": "^2.12.1",
+    "@opentelemetry/sdk-trace-base": "^2.12.1",
     "@types/node": "^22.20.7",
     "@vitest/coverage-v8": "^5.1.2",
     "effect": "^4.2.1",

@@ -528,12 +528,12 @@ describe("leases", () => {
     const job = defineJob("hb", {
       handler: async () => {
         runs += 1;
-        await wait(1_000);
+        // Several leases long, so only heartbeats keep the job owned.
+        await wait(1_200);
       },
     });
-    // The handler outlives several leases. 300 ms leaves 200 ms of slack per
-    // renewal, so a busy CI database (5 test files in parallel) can't make a
-    // single slow heartbeat lose the lease.
+    // 120 ms leases expired during event-loop stalls on loaded CI runners
+    // (coverage on), letting the other worker re-claim the job.
     const s = makeSkiplane({ jobs: [job], leaseMs: 300 });
     const { id } = await s.enqueue(job, undefined);
     s.work({ concurrency: 2 });

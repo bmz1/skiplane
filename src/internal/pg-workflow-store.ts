@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 
 import { WorkflowNotFoundError } from "../errors.js";
+import type { TraceCarrier } from "../telemetry.js";
 import type { Queryable } from "../types.js";
 import type {
   WorkflowRun,
@@ -47,6 +48,8 @@ export interface WorkflowRow {
   started_at: Date | null;
   finished_at: Date | null;
   last_error: string | null;
+  /** Present from schema version 6. */
+  trace_context?: TraceCarrier | null;
 }
 
 export interface ClaimedWorkflowRow extends WorkflowRow {
@@ -80,6 +83,8 @@ export interface NewWorkflow {
   delayMs: number;
   parentId: string | null;
   parentStepKey: string | null;
+  /** Written only by a store created with `traceContext: true`. */
+  traceContext?: TraceCarrier | null;
 }
 
 export interface StepWrite {
@@ -129,6 +134,8 @@ export class PgWorkflowStore {
   public constructor(
     private readonly pool: Pool,
     tableName: string,
+    /** Store `NewWorkflow.traceContext` (needs schema version 6). */
+    private readonly traceContext = false,
   ) {
     const names = workflowTableNames(tableName);
     this.w = quoteIdentifier(names.workflows);
@@ -144,20 +151,41 @@ export class PgWorkflowStore {
     client: Queryable = this.pool,
   ): Promise<{ ids: string[]; inserted: Set<string> }> {
     const ids = rows.map((r) => r.id ?? randomUUID());
+    const traced = this.traceContext;
+    const params: unknown[] = [
+      ids,
+      rows.map((r) => r.name),
+      rows.map((r) => JSON.stringify(r.input ?? null)),
+      rows.map((r) => r.priority),
+      rows.map((r) => r.maxAttempts),
+      rows.map((r) => r.dedupeKey),
+      rows.map((r) => r.runAt),
+      rows.map((r) => r.delayMs),
+      rows.map((r) => r.parentId),
+      rows.map((r) => r.parentStepKey),
+      this.channel,
+    ];
+    if (traced) {
+      params.push(
+        rows.map((r) =>
+          r.traceContext ? JSON.stringify(r.traceContext) : null,
+        ),
+      );
+    }
     const result = await client.query<{ id: string }>(
       `WITH input AS (
          SELECT * FROM unnest(
            $1::uuid[], $2::text[], $3::text[], $4::int[], $5::int[], $6::text[],
-           $7::timestamptz[], $8::bigint[], $9::uuid[], $10::text[]
+           $7::timestamptz[], $8::bigint[], $9::uuid[], $10::text[]${traced ? ", $12::text[]" : ""}
          ) AS i(id, name, input, priority, max_attempts, dedupe_key, run_at, delay_ms,
-                parent_id, parent_step_key)
+                parent_id, parent_step_key${traced ? ", trace_context" : ""})
        ), ins AS (
          INSERT INTO ${this.w}
            (id, name, input, status, priority, max_attempts, dedupe_key, available_at,
-            parent_id, parent_step_key)
+            parent_id, parent_step_key${traced ? ", trace_context" : ""})
          SELECT id, name, input::jsonb, 'queued', priority, max_attempts, dedupe_key,
                 COALESCE(run_at, NOW() + delay_ms * INTERVAL '1 millisecond'),
-                parent_id, parent_step_key
+                parent_id, parent_step_key${traced ? ", trace_context::jsonb" : ""}
          FROM input
          ON CONFLICT DO NOTHING
          RETURNING id, name, available_at
@@ -166,19 +194,7 @@ export class PgWorkflowStore {
          FROM (SELECT DISTINCT name FROM ins WHERE available_at <= NOW()) k
        )
        SELECT ins.id FROM ins CROSS JOIN notified`,
-      [
-        ids,
-        rows.map((r) => r.name),
-        rows.map((r) => JSON.stringify(r.input ?? null)),
-        rows.map((r) => r.priority),
-        rows.map((r) => r.maxAttempts),
-        rows.map((r) => r.dedupeKey),
-        rows.map((r) => r.runAt),
-        rows.map((r) => r.delayMs),
-        rows.map((r) => r.parentId),
-        rows.map((r) => r.parentStepKey),
-        this.channel,
-      ],
+      params,
     );
     return { ids, inserted: new Set(result.rows.map((r) => r.id)) };
   }
