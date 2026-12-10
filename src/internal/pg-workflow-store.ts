@@ -10,6 +10,14 @@ import type {
   WorkflowStep,
   WorkflowStepKind,
 } from "../workflow-types.js";
+import {
+  type ChildJobTables,
+  childJobActive,
+  childJobTables,
+  findStrandedParents,
+  resolveChildJobSteps,
+  resolveParents,
+} from "./child-jobs.js";
 import type { Lease } from "./pg-store.js";
 import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 
@@ -60,7 +68,7 @@ export interface StepRow {
   workflow_id: string;
   step_key: string;
   kind: WorkflowStepKind;
-  status: "waiting" | "completed" | "failed";
+  status: "waiting" | "completed" | "failed" | "cancelled";
   attempts: number;
   output: unknown;
   error: string | null;
@@ -130,18 +138,24 @@ export class PgWorkflowStore {
   private readonly w: string;
   private readonly ws: string;
   private readonly wsig: string;
+  private readonly children: ChildJobTables;
 
   public constructor(
     private readonly pool: Pool,
     tableName: string,
     /** Store `NewWorkflow.traceContext` (needs schema version 6). */
     private readonly traceContext = false,
+    /** Cancels a queued child job (`PgQueueStore.cancel`). */
+    private readonly cancelJob: (
+      id: string,
+    ) => Promise<unknown> = async () => {},
   ) {
     const names = workflowTableNames(tableName);
     this.w = quoteIdentifier(names.workflows);
     this.ws = quoteIdentifier(names.steps);
     this.wsig = quoteIdentifier(names.signals);
     this.channel = derivedIdentifier(tableName, "skiplane_wf");
+    this.children = childJobTables(tableName);
   }
 
   // ---------------------------------------------------------------- starting
@@ -617,6 +631,181 @@ export class PgWorkflowStore {
     });
   }
 
+  /**
+   * Starts a child job for step `key`, exactly once: under the parent's row
+   * lock, an existing step row means the job was already inserted.
+   * `insertJob` inserts it on the same transaction (schema version 7).
+   */
+  public async invokeChildJob(
+    lease: Lease,
+    key: string,
+    insertJob: (client: PoolClient, childId: string) => Promise<void>,
+  ): Promise<Fenced<StepRow>> {
+    return this.tx(async (client) => {
+      if (!(await this.lockOwned(client, lease))) {
+        return { owned: false };
+      }
+      const existing = await client.query<StepRow>(
+        `SELECT * FROM ${this.ws} WHERE workflow_id = $1 AND step_key = $2`,
+        [lease.id, key],
+      );
+      if (existing.rows[0]) {
+        return { owned: true, value: existing.rows[0] };
+      }
+      const childId = randomUUID();
+      await insertJob(client, childId);
+      return this.recordStep(
+        lease,
+        {
+          key,
+          kind: "job",
+          status: "waiting",
+          attempts: 0,
+          output: null,
+          error: null,
+          wakeAt: null,
+          wakeAfterMs: null,
+          signalName: null,
+          childId,
+        },
+        client,
+      );
+    });
+  }
+
+  /**
+   * Re-reads a waiting job step, resolving it first if its child finished
+   * without resolving it (reaped, cancelled, or settled by an older worker).
+   */
+  public async pollChildJob(
+    lease: Lease,
+    key: string,
+  ): Promise<Fenced<StepRow>> {
+    return this.tx(async (client) => {
+      if (!(await this.lockOwned(client, lease))) {
+        return { owned: false };
+      }
+      await resolveChildJobSteps(client, this.children, lease.id, key);
+      const step = await client.query<StepRow>(
+        `SELECT * FROM ${this.ws} WHERE workflow_id = $1 AND step_key = $2`,
+        [lease.id, key],
+      );
+      return { owned: true, value: step.rows[0] as StepRow };
+    });
+  }
+
+  /**
+   * Checkpoints the winner of `ctx.race` under `key` and, in the same
+   * transaction, cancels the losing branches' waiting steps so they never
+   * wake the workflow or consume a signal. Returns the children those steps
+   * were waiting on, for the caller to cancel once this has committed.
+   */
+  public async recordRace(
+    lease: Lease,
+    key: string,
+    result: { output: string } | { error: string },
+    loserKeys: readonly string[],
+  ): Promise<
+    Fenced<{
+      row: StepRow;
+      children: { kind: WorkflowStepKind; id: string }[];
+    }>
+  > {
+    return this.tx(async (client) => {
+      if (!(await this.lockOwned(client, lease))) {
+        return { owned: false };
+      }
+      const children = await this.cancelWaiting(client, lease.id, loserKeys);
+      const recorded = await this.recordStep(
+        lease,
+        {
+          key,
+          kind: "race",
+          status: "output" in result ? "completed" : "failed",
+          attempts: 0,
+          output: "output" in result ? result.output : null,
+          error: "error" in result ? result.error : null,
+          wakeAt: null,
+          wakeAfterMs: null,
+          signalName: null,
+          childId: null,
+        },
+        client,
+      );
+      if (!recorded.owned) {
+        return recorded;
+      }
+      return {
+        owned: true,
+        value: { row: recorded.value, children },
+      };
+    });
+  }
+
+  /** Cancels waits a losing race branch registered after the race was decided. */
+  public async cancelSteps(
+    lease: Lease,
+    keys: readonly string[],
+  ): Promise<Fenced<{ kind: WorkflowStepKind; id: string }[]>> {
+    return this.tx(async (client) => {
+      if (!(await this.lockOwned(client, lease))) {
+        return { owned: false };
+      }
+      return {
+        owned: true,
+        value: await this.cancelWaiting(client, lease.id, keys),
+      };
+    });
+  }
+
+  private async cancelWaiting(
+    client: PoolClient,
+    id: string,
+    keys: readonly string[],
+  ): Promise<{ kind: WorkflowStepKind; id: string }[]> {
+    if (keys.length === 0) {
+      return [];
+    }
+    const { rows } = await client.query<{
+      kind: WorkflowStepKind;
+      child_id: string | null;
+    }>(
+      `UPDATE ${this.ws}
+       SET status = 'cancelled', error = 'Its ctx.race branch lost',
+           completed_at = NOW(), updated_at = NOW()
+       WHERE workflow_id = $1 AND step_key = ANY($2::text[]) AND status = 'waiting'
+       RETURNING kind, child_id`,
+      [id, keys],
+    );
+    return rows
+      .filter((r) => r.child_id !== null)
+      .map((r) => ({ kind: r.kind, id: r.child_id as string }));
+  }
+
+  /** Cancels a child job or workflow left behind by a lost `ctx.race` branch. */
+  public async cancelChild(child: {
+    kind: WorkflowStepKind;
+    id: string;
+  }): Promise<void> {
+    if (child.kind === "job") {
+      await this.cancelJob(child.id);
+    } else if (child.kind === "workflow") {
+      await this.cancel(child.id);
+    }
+  }
+
+  /**
+   * Resolves and wakes workflows whose child jobs finished without waking
+   * them (reaped after a crash, cancelled, or settled by a pre-2.6 worker).
+   * Needs schema version 7.
+   */
+  public async sweepChildJobs(limit = 100): Promise<void> {
+    const parents = await findStrandedParents(this.pool, this.children, limit);
+    if (parents.length > 0) {
+      await resolveParents(this.pool, this.children, parents);
+    }
+  }
+
   // ------------------------------------------------------- turn settlement
 
   /**
@@ -654,6 +843,7 @@ export class PgWorkflowStore {
              OR (s.kind = 'workflow' AND EXISTS (
                    SELECT 1 FROM ${this.w} c
                    WHERE c.id = s.child_id AND c.status IN ${TERMINAL}))
+             OR (s.kind = 'job' AND NOT ${childJobActive(this.children)})
            ), FALSE) AS ready,
            MIN(s.wake_at) FILTER (WHERE s.status = 'waiting') AS wake_at
          FROM ${this.ws} s
@@ -993,6 +1183,16 @@ export class PgWorkflowStore {
     );
     for (const child of rows) {
       await this.cancel(child.id);
+    }
+    // Queued child jobs are cancelled; running ones finish, and their
+    // outcome is dropped (the parent's step is no longer waiting).
+    const jobs = await this.pool.query<{ child_id: string }>(
+      `SELECT child_id FROM ${this.ws}
+       WHERE workflow_id = $1 AND kind = 'job' AND status = 'waiting'`,
+      [id],
+    );
+    for (const job of jobs.rows) {
+      await this.cancelJob(job.child_id);
     }
   }
 

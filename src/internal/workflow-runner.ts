@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import type { PoolClient } from "pg";
 
-import { isJobResult } from "../define-job.js";
+import { type AnyJobDefinition, isJobResult } from "../define-job.js";
 import {
   DuplicateStepKeyError,
   JobFailedError,
@@ -19,6 +19,7 @@ import type {
 import type { Backoff, FailResult, RetryResult } from "../types.js";
 import type {
   AnyWorkflowDefinition,
+  InvokeJobOptions,
   SignalWaitResult,
   StepContext,
   StepControl,
@@ -27,7 +28,7 @@ import type {
   WorkflowRun,
   WorkflowStepKind,
 } from "../workflow-types.js";
-import type { Lease } from "./pg-store.js";
+import type { Lease, PgQueueStore } from "./pg-store.js";
 import {
   type ClaimedWorkflowRow,
   type Fenced,
@@ -84,6 +85,11 @@ export interface WorkflowEmitter {
 export interface WorkflowRunnerConfig {
   store: PgWorkflowStore;
   definitions: ReadonlyMap<string, AnyWorkflowDefinition>;
+  /** Job kinds `ctx.invokeJob` may start. */
+  jobs: ReadonlyMap<string, AnyJobDefinition>;
+  jobStore: PgQueueStore;
+  /** Ensures schema version 7 before the first `ctx.invokeJob`. */
+  ensureChildJobs: () => Promise<void>;
   defaultBackoff: Backoff;
   defaultMaxAttempts: number;
   events: WorkflowEmitter;
@@ -445,11 +451,17 @@ class Turn {
     this.quiescence = new Promise<void>((resolve) => {
       this.resolveQuiet = resolve;
     });
-    this.ctx = {
+    this.ctx = this.makeCtx(null);
+  }
+
+  /** The `ctx` for the handler (`scope` null) or for one `ctx.race` branch. */
+  private makeCtx(scope: Scope | null): WorkflowContext {
+    const o = this.o;
+    return {
       workflowId: o.run.id,
       signal: o.abort.signal,
       step: (key, fn, options) =>
-        this.op(key, () =>
+        this.op(key, scope, () =>
           this.runStep(key, "step", options ?? {}, async (context) => {
             const value = await fn(context);
             if (isJobResult(value)) {
@@ -472,7 +484,7 @@ class Turn {
           }),
         ),
       transaction: (key, fn, options) =>
-        this.op(key, () =>
+        this.op(key, scope, () =>
           this.runStep(key, "transaction", options ?? {}, async (context) => {
             const recorded = await this.o.store.runTransactionStep(
               o.lease,
@@ -490,7 +502,8 @@ class Turn {
             return { row: this.owned(recorded) };
           }),
         ),
-      sleep: (key, duration) => this.op(key, () => this.sleep(key, duration)),
+      sleep: (key, duration) =>
+        this.op(key, scope, () => this.sleep(key, duration)),
       waitForSignal: ((
         key: string,
         signalName: string,
@@ -499,12 +512,22 @@ class Turn {
           timeoutMs?: number;
         },
       ) =>
-        this.op(key, () =>
+        this.op(key, scope, () =>
           this.waitForSignal(key, signalName, options ?? {}),
         )) as WorkflowContext["waitForSignal"],
       invokeWorkflow: (key, workflow, input, options) =>
-        this.op(key, () => this.invokeWorkflow(key, workflow, input, options)),
+        this.op(key, scope, () =>
+          this.invokeWorkflow(key, workflow, input, options),
+        ),
+      invokeJob: (key, job, payload, options) =>
+        this.op(key, scope, () =>
+          this.invokeJob(key, job, payload, options),
+        ) as Promise<never>,
       all: (branches) => Promise.all(branches) as Promise<never>,
+      race: ((
+        key: string,
+        branches: Record<string, (ctx: WorkflowContext) => Promise<unknown>>,
+      ) => this.race(key, branches, scope)) as WorkflowContext["race"],
     };
   }
 
@@ -542,13 +565,8 @@ class Turn {
     });
   }
 
-  private async op<T>(
-    key: string,
-    body: () => Promise<OpResult<T>>,
-  ): Promise<T> {
-    if (this.ended) {
-      return never<T>();
-    }
+  /** Validates and claims `key` for this run, and attributes it to `scope`. */
+  private claimKey(key: string, scope: Scope | null): void {
     if (typeof key !== "string" || key.length === 0) {
       throw new TypeError("A workflow step key must be a non-empty string.");
     }
@@ -558,21 +576,160 @@ class Turn {
       );
     }
     this.seen.add(key);
+    for (let s = scope; s; s = s.parent) {
+      s.keys.add(key);
+    }
+  }
+
+  private async op<T>(
+    key: string,
+    scope: Scope | null,
+    body: () => Promise<OpResult<T>>,
+  ): Promise<T> {
+    if (this.ended || lost(scope)) {
+      return never<T>();
+    }
+    this.claimKey(key, scope);
+    if (this.steps.get(key)?.status === "cancelled") {
+      throw new WorkflowStepError(key, "cancelled: its ctx.race branch lost", {
+        attempts: 0,
+      });
+    }
     this.active += 1;
     let result: OpResult<T> | undefined;
     try {
       result = await body();
+      // The branch lost its race while this was in flight: undo the wait.
+      if (result.type === "wait" && lost(scope)) {
+        await this.cancelLosers([key]);
+      }
     } finally {
-      if (result?.type === "wait") {
+      if (result?.type === "wait" && !lost(scope)) {
         this.waits.add(key);
       }
       this.active -= 1;
       this.check();
     }
-    if (result.type === "wait") {
+    if (result.type === "wait" || lost(scope)) {
       return never<T>();
     }
     return result.value;
+  }
+
+  /** Cancels waits a losing race branch registered, and their children. */
+  private async cancelLosers(keys: readonly string[]): Promise<void> {
+    const cancelled = this.owned(
+      await this.o.store.cancelSteps(this.o.lease, keys),
+    );
+    await this.cancelChildren(cancelled);
+  }
+
+  private async cancelChildren(
+    children: readonly { kind: WorkflowStepKind; id: string }[],
+  ): Promise<void> {
+    for (const child of children) {
+      try {
+        await this.o.store.cancelChild(child);
+      } catch (error) {
+        // Best effort: an orphaned child finishes and resolves nothing.
+        this.o.events.emit("error", { error });
+      }
+    }
+  }
+
+  private async race(
+    key: string,
+    branches: Record<string, (ctx: WorkflowContext) => Promise<unknown>>,
+    scope: Scope | null,
+  ): Promise<unknown> {
+    if (this.ended || lost(scope)) {
+      return never();
+    }
+    this.claimKey(key, scope);
+    const cached = this.steps.get(key);
+    if (cached?.status === "completed") {
+      return cached.output;
+    }
+    if (cached?.status === "failed") {
+      throw new WorkflowStepError(key, cached.error ?? "failed", {
+        attempts: 0,
+      });
+    }
+    const names = Object.keys(branches);
+    if (names.length === 0) {
+      throw new TypeError(`ctx.race("${key}") needs at least one branch.`);
+    }
+    const scopes: Scope[] = names.map(() => ({
+      lost: false,
+      keys: new Set<string>(),
+      parent: scope,
+    }));
+    type Settled =
+      | { index: number; ok: true; value: unknown }
+      | { index: number; ok: false; error: unknown };
+    const first = await Promise.race(
+      names.map((name, index) =>
+        Promise.resolve()
+          .then(() =>
+            (branches[name] as (ctx: WorkflowContext) => Promise<unknown>)(
+              this.makeCtx(scopes[index] as Scope),
+            ),
+          )
+          .then(
+            (value): Settled => ({ index, ok: true, value }),
+            (error: unknown): Settled => ({ index, ok: false, error }),
+          ),
+      ),
+    );
+    if (this.ended || lost(scope)) {
+      return never();
+    }
+    for (const [index, branch] of scopes.entries()) {
+      branch.lost = index !== first.index;
+    }
+    // Only a durable failure (a checkpointed step that failed) is a
+    // deterministic result; anything else fails the turn without a checkpoint.
+    if (!first.ok && !(first.error instanceof WorkflowStepError)) {
+      throw first.error;
+    }
+    const winner = names[first.index] as string;
+    const result = first.ok
+      ? { output: encodeStepOutput({ winner, value: first.value }) }
+      : { error: (first.error as WorkflowStepError).message };
+    const loserKeys = scopes.flatMap((branch) =>
+      branch.lost ? [...branch.keys] : [],
+    );
+    const startedAt = performance.now();
+    this.active += 1;
+    let row: StepRow;
+    try {
+      const recorded = this.owned(
+        await this.o.store.recordRace(this.o.lease, key, result, loserKeys),
+      );
+      row = recorded.row;
+      for (const loser of loserKeys) {
+        this.waits.delete(loser);
+      }
+      this.steps.set(key, row);
+      this.progressed = true;
+      await this.cancelChildren(recorded.children);
+    } finally {
+      this.active -= 1;
+      this.check();
+    }
+    if (row.status !== "completed") {
+      throw new WorkflowStepError(key, row.error ?? "failed", {
+        attempts: 0,
+        cause: first.ok ? undefined : first.error,
+      });
+    }
+    this.o.events.emit("workflowStepCompleted", {
+      workflow: this.o.run,
+      stepKey: key,
+      kind: "race",
+      durationMs: performance.now() - startedAt,
+    });
+    return row.output;
   }
 
   private stepFailed(
@@ -1023,6 +1180,112 @@ class Turn {
     }
     return { type: "value", value: await decode(row.output, workflow.output) };
   }
+
+  private async invokeJob(
+    key: string,
+    job: AnyJobDefinition,
+    payload: unknown,
+    options: InvokeJobOptions = {},
+  ): Promise<OpResult<unknown>> {
+    const runner = this.o.runner;
+    const registered = runner.jobs.get(job.name);
+    if (!registered || registered !== job) {
+      throw new Error(
+        `Job "${job.name}" is not registered with this Skiplane.`,
+      );
+    }
+    let row = this.steps.get(key);
+    if (!row) {
+      if (job.schema) {
+        await validatePayload(job.schema, payload);
+      }
+      await runner.ensureChildJobs();
+      const child = {
+        kind: job.name,
+        payload,
+        priority: clampInt(
+          "priority",
+          options.priority,
+          job.priority ?? 0,
+          -MAX_INT4,
+          MAX_INT4,
+        ),
+        maxAttempts: clampInt(
+          "maxAttempts",
+          options.maxAttempts,
+          job.maxAttempts ?? runner.defaultMaxAttempts,
+          1,
+          MAX_INT4,
+        ),
+        dedupeKey: null,
+        runAt: null,
+        delayMs: clampInt("delayMs", options.delayMs, 0, 0),
+        parentWorkflowId: this.o.run.id,
+        parentStepKey: key,
+      };
+      const invoke = (traceContext: TraceCarrier | null) =>
+        this.o.store.invokeChildJob(this.o.lease, key, (client, id) =>
+          runner.jobStore.insertChild(client, { ...child, id, traceContext }),
+        );
+      const telemetry = runner.telemetry;
+      row = this.owned(
+        telemetry
+          ? await traced(
+              telemetry.enqueue({
+                type: "job",
+                name: job.name,
+                operation: "invokeJob",
+                count: 1,
+              }),
+              (scope) => invoke(scope.carrier),
+              (fenced) =>
+                fenced.owned
+                  ? {
+                      outcome: "completed",
+                      attributes: {
+                        "skiplane.job.id": fenced.value.child_id ?? "",
+                        "skiplane.workflow.step.key": key,
+                      },
+                    }
+                  : { outcome: "lease_lost" },
+            )
+          : await invoke(null),
+      );
+      this.steps.set(key, row);
+      this.progressed = true;
+    } else if (row.status === "waiting") {
+      // Woken for something else, or the child finished without resolving
+      // this step (reaped, cancelled, settled by an older worker): look.
+      row = this.owned(await this.o.store.pollChildJob(this.o.lease, key));
+      this.steps.set(key, row);
+      this.progressed ||= row.status !== "waiting";
+    }
+    if (row.status === "waiting") {
+      return { type: "wait" };
+    }
+    if (row.status !== "completed") {
+      throw new WorkflowStepError(key, row.error ?? "child job failed", {
+        attempts: row.attempts,
+      });
+    }
+    return { type: "value", value: await decode(row.output, job.output) };
+  }
+}
+
+/** A `ctx.race` branch: the keys it used, and whether another branch won. */
+interface Scope {
+  lost: boolean;
+  keys: Set<string>;
+  parent: Scope | null;
+}
+
+function lost(scope: Scope | null): boolean {
+  for (let s = scope; s; s = s.parent) {
+    if (s.lost) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function sleepFor(ms: number, signal: AbortSignal): Promise<void> {

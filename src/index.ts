@@ -6,6 +6,7 @@ export {
   type InputOf,
   type JobDefinition,
   type JobOf,
+  type OutputOf,
   type PayloadOf,
   retry,
 } from "./define-job.js";
@@ -47,6 +48,8 @@ export {
   type SkiplaneEvents,
   type SkiplaneOptions,
   type Worker,
+  type WorkflowSchedule,
+  type WorkflowScheduleOf,
   type WorkOptions,
 } from "./skiplane.js";
 export type {
@@ -80,6 +83,8 @@ export type {
 } from "./workflow-client.js";
 export type {
   AnyWorkflowDefinition,
+  InvokeJobOptions,
+  RaceResult,
   SignalWaitResult,
   StepContext,
   StepOptions,

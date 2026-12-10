@@ -24,16 +24,23 @@ export interface JobDefinition<
   TName extends string = string,
   TInput = unknown,
   TPayload = TInput,
+  TOutput = void,
 > extends Readonly<JobOptions> {
   readonly name: TName;
   readonly schema?: StandardSchemaV1<TInput, TPayload>;
-  readonly handler: JobHandler<TPayload, TName>;
+  /**
+   * Validates what the handler returns. The result is stored on the job
+   * (`getJob(id).output`) and handed to a workflow that `ctx.invokeJob`ed it.
+   */
+  readonly output?: StandardSchemaV1<unknown, TOutput>;
+  // biome-ignore lint/suspicious/noExplicitAny: the handler's own return type is erased here
+  readonly handler: JobHandler<TPayload, TName, any>;
   /** Type-only carrier for inference; never set at runtime. */
-  readonly "~types"?: { input: TInput; payload: TPayload };
+  readonly "~types"?: { input: TInput; payload: TPayload; output: TOutput };
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: variance escape hatch for collections of definitions
-export type AnyJobDefinition = JobDefinition<any, any, any>;
+export type AnyJobDefinition = JobDefinition<any, any, any, any>;
 
 export type InputOf<D extends AnyJobDefinition> = NonNullable<
   D["~types"]
@@ -41,6 +48,13 @@ export type InputOf<D extends AnyJobDefinition> = NonNullable<
 export type PayloadOf<D extends AnyJobDefinition> = NonNullable<
   D["~types"]
 >["payload"];
+/**
+ * What `ctx.invokeJob` resolves with: the `output` schema's output, else the
+ * handler's return type (as JSON: a `Date` arrives as a string).
+ */
+export type OutputOf<D extends AnyJobDefinition> = NonNullable<
+  D["~types"]
+>["output"];
 
 /** Distributes over a union of definitions: a `Job` discriminated by `kind`. */
 export type JobOf<D extends AnyJobDefinition> = D extends AnyJobDefinition
@@ -66,29 +80,80 @@ export type DefinitionByName<
 export function defineJob<
   const TName extends string,
   TSchema extends StandardSchemaV1,
+  TOutputSchema extends StandardSchemaV1,
 >(
   name: TName,
   definition: JobOptions & {
     schema: TSchema;
-    handler: JobHandler<StandardSchemaV1.InferOutput<TSchema>, TName>;
+    output: TOutputSchema;
+    handler: JobHandler<
+      StandardSchemaV1.InferOutput<TSchema>,
+      TName,
+      StandardSchemaV1.InferInput<TOutputSchema>
+    >;
   },
 ): JobDefinition<
   TName,
   StandardSchemaV1.InferInput<TSchema>,
-  StandardSchemaV1.InferOutput<TSchema>
+  StandardSchemaV1.InferOutput<TSchema>,
+  StandardSchemaV1.InferOutput<TOutputSchema>
 >;
-export function defineJob<const TName extends string, TPayload = unknown>(
+export function defineJob<
+  const TName extends string,
+  TSchema extends StandardSchemaV1,
+  TOutput = void,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema: TSchema;
+    output?: undefined;
+    handler: JobHandler<StandardSchemaV1.InferOutput<TSchema>, TName, TOutput>;
+  },
+): JobDefinition<
+  TName,
+  StandardSchemaV1.InferInput<TSchema>,
+  StandardSchemaV1.InferOutput<TSchema>,
+  TOutput
+>;
+export function defineJob<
+  const TName extends string,
+  TOutputSchema extends StandardSchemaV1,
+  TPayload = unknown,
+>(
   name: TName,
   definition: JobOptions & {
     schema?: undefined;
-    handler: JobHandler<TPayload, TName>;
+    output: TOutputSchema;
+    handler: JobHandler<
+      TPayload,
+      TName,
+      StandardSchemaV1.InferInput<TOutputSchema>
+    >;
   },
-): JobDefinition<TName, TPayload, TPayload>;
+): JobDefinition<
+  TName,
+  TPayload,
+  TPayload,
+  StandardSchemaV1.InferOutput<TOutputSchema>
+>;
+export function defineJob<
+  const TName extends string,
+  TPayload = unknown,
+  TOutput = void,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema?: undefined;
+    output?: undefined;
+    handler: JobHandler<TPayload, TName, TOutput>;
+  },
+): JobDefinition<TName, TPayload, TPayload, TOutput>;
 export function defineJob(
   name: string,
   definition: JobOptions & {
     schema?: StandardSchemaV1;
-    handler: JobHandler<unknown>;
+    output?: StandardSchemaV1;
+    handler: JobHandler<unknown, string, unknown>;
   },
 ): AnyJobDefinition {
   if (!name) {
