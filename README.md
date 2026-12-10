@@ -47,9 +47,12 @@ belongs to, and it exists only if that transaction commits.
 - 🧭 **Durable workflows.** Multi-step functions whose steps are
   checkpointed in Postgres: they survive crashes and deploys, sleep for days,
   wait for signals and fan out to child workflows. See [Durable workflows](#durable-workflows).
+- 🔭 **OpenTelemetry.** Traces that follow a job from the request that
+  enqueued it into its handler, plus queue metrics. Opt-in, free when off.
+  See [OpenTelemetry](#opentelemetry).
 - 🪶 **Small.** Its runtime dependencies are `pg` and the zero-dependency
   [croner](https://github.com/Hexagon/croner) cron parser.
-  [Effect](#effect) support is an optional subpath.
+  [Effect](#effect) and [OpenTelemetry](#opentelemetry) support are optional subpaths.
 
 <br>
 
@@ -62,6 +65,7 @@ belongs to, and it exists only if that transaction commits.
 - [Recipes](#recipes)
 - [Durable workflows](#durable-workflows)
 - [Effect](#effect)
+- [OpenTelemetry](#opentelemetry)
 - [How it works](#how-it-works)
 - [API reference](#api-reference)
 - [Production checklist](#production-checklist)
@@ -628,9 +632,82 @@ const signup = Effect.gen(function* () {
 | Handler | `async (job, { signal })` | `(job) => Effect<…, E, R>`; `R` flows into the layer's requirements |
 | Cancellation | `AbortSignal` | fiber interruption, so finalizers run |
 | Typed failures | – | an `E` failure counts as a throw (backoff, retry) |
-| Tracing | events | each run is wrapped in a `skiplane.job <name>` span with id, kind and attempt |
+| Tracing | events, or [`skiplane/otel`](#opentelemetry) | each run is wrapped in a `skiplane.job <name>` span with id, kind and attempt |
 | Lifecycle | `close()`, `stop()` | scoped: the layer owns the client, and `work()` is scoped |
 | `getJob` | `Job \| null` | `Option<Job>` |
+
+## OpenTelemetry
+
+`skiplane/otel` traces enqueues, job attempts, workflow turns and steps, and
+records queue metrics. `@opentelemetry/api` (1.7+) is an optional peer
+dependency and only this subpath imports it. Bring your own SDK, such as
+`@opentelemetry/sdk-node`; with no SDK registered every span and instrument is
+a no-op.
+
+```ts
+import { NodeSDK } from "@opentelemetry/sdk-node";
+import { openTelemetry } from "skiplane/otel";
+
+new NodeSDK({ /* exporters, instrumentations */ }).start(); // before Skiplane records anything
+
+const skiplane = new Skiplane({ pool, jobs, workflows, telemetry: openTelemetry() });
+```
+
+The trace context active when you call `enqueue`, `enqueueMany`,
+`triggerSchedule` or `workflows.start` is stored with the job (W3C
+`traceparent`, plus `baggage` if your propagator writes it). The worker that
+claims the job continues that trace, so one trace reads
+`POST /signup → enqueue email.send → process email.send → your fetch/pg spans`,
+even when the handler runs on another machine minutes later. Handlers run with
+their span active: anything you or an auto-instrumentation creates inside
+nests under it.
+
+| Span | Kind | Around |
+| --- | --- | --- |
+| `enqueue <kind>` | producer | `enqueue`, `enqueueMany` (one span per batch), `triggerSchedule` |
+| `process <kind>` | consumer | one attempt: decoding, the handler, persisting the outcome. Each retry is a new span with the same parent. |
+| `start <workflow>` | producer | `workflows.start`, and `ctx.invokeWorkflow` inside a parent workflow |
+| `run <workflow>` | consumer | one turn (replay) of a workflow, until it completes, suspends or fails |
+| `step <key>` / `transaction <key>` | internal | one executed attempt of `ctx.step` / `ctx.transaction`. Steps replayed from their checkpoint get no span. |
+
+Spans carry `messaging.*` attributes, `skiplane.job.id`, `skiplane.job.attempt`,
+`skiplane.workflow.id`, … and `skiplane.outcome` (`completed`, `retry`,
+`failed`, `suspended`, `cancelled`, `interrupted`, `lease_lost`,
+`deduplicated`). A thrown error is recorded as an exception and sets the span's
+status to error. Payloads, inputs and step outputs are never recorded.
+
+| Metric | Type | Attributes |
+| --- | --- | --- |
+| `skiplane.job.enqueued` | counter | `skiplane.job.kind` (deduplicated enqueues are not counted) |
+| `skiplane.job.duration` | histogram, s | `skiplane.job.kind`, `skiplane.outcome`, `error.type` |
+| `skiplane.job.wait` | histogram, s | `skiplane.job.kind`: from runnable to claimed, on the database clock. Your queue lag. |
+| `skiplane.job.active` | up-down counter | `skiplane.job.kind`: attempts running in this process |
+| `skiplane.workflow.started` | counter | `skiplane.workflow.name` |
+| `skiplane.workflow.turn.duration` | histogram, s | `skiplane.workflow.name`, `skiplane.outcome`, `error.type` |
+| `skiplane.workflow.turn.active` | up-down counter | `skiplane.workflow.name` |
+| `skiplane.workflow.step.duration` | histogram, s | `skiplane.workflow.name`, `skiplane.workflow.step.kind`, `skiplane.outcome` (no step key: keys like `sync:${id}` would explode cardinality) |
+
+`openTelemetry(options)`:
+
+| Option | Default | |
+| --- | --- | --- |
+| `tracerProvider` | global | |
+| `meterProvider` | global, looked up at the first measurement | |
+| `propagator` | global | |
+| `traces` | `true` | `false` records no spans and stores no trace context. |
+| `metrics` | `true` | |
+| `links` | `false` | Start each attempt and turn in a new trace that *links* to the enqueue span instead of being its child. Use it when retries over hours or workflows that sleep for days make single traces unwieldy. |
+
+Telemetry needs schema version 6, which adds a nullable `trace_context` column
+to the jobs and workflows tables (a catalog-only change: no rewrite, no long
+lock). `autoMigrate` applies it; with `autoMigrate: false` run
+`npx skiplane migrate` first. Instances without `telemetry` keep requiring
+their old version, and without it Skiplane runs exactly the queries it ran
+before. Jobs enqueued without a trace context (by cron ticks, by an instance
+without telemetry, or before the upgrade) start a new trace when processed.
+
+`telemetry` takes any object implementing `SkiplaneTelemetry` (exported from
+`skiplane`), if you want to wire another tracing system to the same hooks.
 
 ## CLI
 
@@ -733,6 +810,7 @@ With `autoMigrate: false` the schema is only read; see
 | `leaseMs` | `30_000` | Visibility timeout. Renewed every `leaseMs / 3`. |
 | `pollIntervalMs` | `1_000` | Fallback wake-up. New jobs are normally picked up through `NOTIFY`. |
 | `listen` | `true` | Uses one pool connection while workers run. See the [FAQ](#faq) about PgBouncer. |
+| `telemetry` | – | `openTelemetry()` from `skiplane/otel`. Needs schema version 6. See [OpenTelemetry](#opentelemetry). |
 
 ### Methods
 
@@ -805,7 +883,8 @@ is ignored rather than crashing the process.
   usage. Handlers that use the same pool share it.
 - **Schedule `prune()`** if you keep completed jobs.
 - **Alert on `jobFailed` with `willRetry: false`, and on queue lag**
-  (`metrics().oldestQueuedAt`).
+  (`metrics().oldestQueuedAt`, or the `skiplane.job.wait` histogram with
+  [OpenTelemetry](#opentelemetry)).
 - **Keep `leaseMs`** comfortably above your worst event-loop stall; the
   default of 30 s is generous.
 - With `autoMigrate: false`, apply migrations (`npx skiplane migrate`, or

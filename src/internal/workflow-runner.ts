@@ -11,6 +11,11 @@ import {
   WorkflowCancelledError,
   WorkflowStepError,
 } from "../errors.js";
+import type {
+  SkiplaneTelemetry,
+  TelemetryResult,
+  TraceCarrier,
+} from "../telemetry.js";
 import type { Backoff, FailResult, RetryResult } from "../types.js";
 import type {
   AnyWorkflowDefinition,
@@ -31,6 +36,7 @@ import {
 } from "./pg-workflow-store.js";
 import { clampInt, MAX_INT4, MAX_TIMER_MS, serializeError } from "./sql.js";
 import { type StandardSchemaV1, validatePayload } from "./standard-schema.js";
+import { traced } from "./traced.js";
 
 export interface WorkflowEvents {
   /** First turn of a workflow started. */
@@ -81,6 +87,7 @@ export interface WorkflowRunnerConfig {
   defaultBackoff: Backoff;
   defaultMaxAttempts: number;
   events: WorkflowEmitter;
+  telemetry?: SkiplaneTelemetry;
 }
 
 export interface WorkflowEntry {
@@ -138,11 +145,35 @@ async function decode<T>(
 export class WorkflowRunner {
   public constructor(private readonly config: WorkflowRunnerConfig) {}
 
-  public async process(
+  public process(
     row: ClaimedWorkflowRow,
     entry: WorkflowEntry,
     workerSignal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<unknown> {
+    const telemetry = this.config.telemetry;
+    if (!telemetry) {
+      return this.turn(row, entry, workerSignal);
+    }
+    const scope = telemetry.runWorkflowTurn(
+      PgWorkflowStore.toRun(row),
+      row.trace_context ?? null,
+    );
+    return scope
+      .run(() => this.turn(row, entry, workerSignal))
+      .then(
+        (result) => scope.end(result),
+        (error: unknown) => {
+          scope.end({ outcome: "failed", error });
+          throw error;
+        },
+      );
+  }
+
+  private async turn(
+    row: ClaimedWorkflowRow,
+    entry: WorkflowEntry,
+    workerSignal: AbortSignal,
+  ): Promise<TelemetryResult> {
     const { events, store } = this.config;
     const { lease, abort } = entry;
     const definition = this.config.definitions.get(row.name);
@@ -150,7 +181,7 @@ export class WorkflowRunner {
     if (!definition) {
       // Unreachable: claims are filtered by registered names.
       await store.requeue(lease);
-      return;
+      return { outcome: "interrupted" };
     }
 
     let run: WorkflowRun;
@@ -167,10 +198,9 @@ export class WorkflowRunner {
           willRetry: false,
           inputDecoded: false,
         });
-      } else {
-        this.leaseLost(lease);
+        return { outcome: "failed", error };
       }
-      return;
+      return this.leaseLost(lease);
     }
     if (row.turns === 1) {
       events.emit("workflowStarted", { workflow: run });
@@ -241,16 +271,16 @@ export class WorkflowRunner {
           events.emit("workflowCancelled", {
             workflow: { ...run, status: "cancelled", finishedAt: new Date() },
           });
-          return;
+          return { outcome: "cancelled" };
         case "waiting":
           events.emit("workflowSuspended", {
             workflow: { ...run, status: "waiting", availableAt: result.wakeAt },
             wakeAt: result.wakeAt,
             waitingOn: [...turn.waits],
           });
-          return;
+          return suspended(turn.waits);
         case "queued":
-          return;
+          return suspended(turn.waits);
       }
     }
 
@@ -262,10 +292,9 @@ export class WorkflowRunner {
         events.emit("workflowCancelled", {
           workflow: { ...run, status: "cancelled", finishedAt: new Date() },
         });
-      } else {
-        this.leaseLost(lease);
+        return { outcome: "cancelled" };
       }
-      return;
+      return this.leaseLost(lease);
     }
     // Interrupted by stop(): hand it back without counting a failed turn.
     if (
@@ -274,9 +303,9 @@ export class WorkflowRunner {
       !(abortReason instanceof JobTimeoutError)
     ) {
       if (!(await store.requeue(lease))) {
-        this.leaseLost(lease);
+        return this.leaseLost(lease);
       }
-      return;
+      return { outcome: "interrupted" };
     }
 
     if (outcome.type === "returned") {
@@ -312,7 +341,7 @@ export class WorkflowRunner {
         },
         durationMs: finishedAt.getTime() - run.createdAt.getTime(),
       });
-      return;
+      return { outcome: "completed" };
     }
 
     const error =
@@ -339,13 +368,14 @@ export class WorkflowRunner {
       willRetry: result.state === "queued",
       inputDecoded: true,
     });
+    return { outcome: result.state === "queued" ? "retry" : "failed", error };
   }
 
   private async failForGood(
     lease: Lease,
     run: WorkflowRun,
     error: unknown,
-  ): Promise<void> {
+  ): Promise<TelemetryResult> {
     const lastError = serializeError(error);
     if (!(await this.config.store.failPermanent(lease, lastError))) {
       return this.leaseLost(lease);
@@ -356,15 +386,24 @@ export class WorkflowRunner {
       willRetry: false,
       inputDecoded: true,
     });
+    return { outcome: "failed", error };
   }
 
-  private leaseLost(lease: Lease): void {
+  private leaseLost(lease: Lease): TelemetryResult {
     this.config.events.emit("error", {
       error: new LeaseLostError(
         `Lease lost for workflow ${lease.id}; this turn's result was discarded because another worker owns it.`,
       ),
     });
+    return { outcome: "lease_lost" };
   }
+}
+
+function suspended(waits: ReadonlySet<string>): TelemetryResult {
+  return {
+    outcome: "suspended",
+    attributes: { "skiplane.workflow.waiting_on": [...waits] },
+  };
 }
 
 interface TurnOptions {
@@ -619,16 +658,25 @@ class Turn {
             )
           : undefined;
       const startedAt = performance.now();
+      const scope = runner.telemetry?.runStep({
+        workflow: this.o.run,
+        key,
+        kind,
+        attempt,
+      });
       let result:
         | { ok: true; row: StepRow }
         | { ok: false; error: unknown }
         | { ok: "control"; control: StepControl };
       try {
-        const r = await exec({
+        const context: StepContext = {
           signal: stepAbort.signal,
           attempt,
           idempotencyKey: `${this.o.run.id}:${key}`,
-        });
+        };
+        const r = await (scope
+          ? scope.run(() => exec(context))
+          : exec(context));
         result =
           "row" in r
             ? { ok: true, row: r.row }
@@ -637,6 +685,7 @@ class Turn {
         if (error instanceof ControlSignal) {
           result = { ok: "control", control: error.control };
         } else if (error instanceof LeaseLostError) {
+          scope?.end({ outcome: "lease_lost" });
           throw error;
         } else {
           const reason = stepAbort.signal.reason;
@@ -653,9 +702,20 @@ class Turn {
         turnSignal.removeEventListener("abort", onTurnAbort);
       }
       // The turn is over (shutdown, lease lost, cancelled): record nothing.
-      turnSignal.throwIfAborted();
+      if (turnSignal.aborted) {
+        scope?.end({
+          outcome:
+            turnSignal.reason instanceof LeaseLostError
+              ? "lease_lost"
+              : turnSignal.reason instanceof WorkflowCancelledError
+                ? "cancelled"
+                : "interrupted",
+        });
+        turnSignal.throwIfAborted();
+      }
 
       if (result.ok === true) {
+        scope?.end({ outcome: "completed" });
         this.progressed = true;
         this.steps.set(key, result.row);
         this.o.events.emit("workflowStepCompleted", {
@@ -676,6 +736,7 @@ class Turn {
         const control = result.control;
         if (control.type === "fail") {
           error = new JobFailedError(control.reason);
+          scope?.end({ outcome: "failed", error });
           await this.recordFailed(key, kind, attempt, error);
           this.stepFailed(key, kind, error, false);
           throw new WorkflowStepError(key, control.reason, {
@@ -687,6 +748,7 @@ class Turn {
         error = new Error(control.reason ?? "retry() requested");
         attempts = control.countAttempt ? attempt : attempts;
         if (control.countAttempt && attempt >= maxAttempts) {
+          scope?.end({ outcome: "failed", error });
           await this.recordFailed(key, kind, attempt, error);
           this.stepFailed(key, kind, error, false);
           throw new WorkflowStepError(key, serializeError(error), {
@@ -697,6 +759,7 @@ class Turn {
       } else {
         error = result.error;
         if (error instanceof StepOutputError || attempt >= maxAttempts) {
+          scope?.end({ outcome: "failed", error });
           await this.recordFailed(key, kind, attempt, error);
           this.stepFailed(key, kind, error, false);
           throw new WorkflowStepError(
@@ -709,6 +772,11 @@ class Turn {
         delayMs = Math.max(0, backoff(attempt));
       }
 
+      scope?.end({
+        outcome: "retry",
+        error: result.ok === "control" ? undefined : error,
+        attributes: { "skiplane.retry.delay_ms": delayMs },
+      });
       this.stepFailed(key, kind, error, true);
       if (delayMs < inlineRetryMs) {
         await sleepFor(delayMs, turnSignal);
@@ -892,8 +960,10 @@ class Turn {
       if (workflow.schema) {
         await validatePayload(workflow.schema, input);
       }
-      row = this.owned(
-        await this.o.store.invokeChild(this.o.lease, key, {
+      const telemetry = this.o.runner.telemetry;
+      const invoke = (traceContext: TraceCarrier | null) =>
+        this.o.store.invokeChild(this.o.lease, key, {
+          traceContext,
           id: null,
           name: workflow.name,
           input,
@@ -916,7 +986,29 @@ class Turn {
           delayMs: 0,
           parentId: this.o.run.id,
           parentStepKey: key,
-        }),
+        });
+      row = this.owned(
+        telemetry
+          ? await traced(
+              telemetry.enqueue({
+                type: "workflow",
+                name: workflow.name,
+                operation: "invokeWorkflow",
+                count: 1,
+              }),
+              (scope) => invoke(scope.carrier),
+              (fenced) =>
+                fenced.owned
+                  ? {
+                      outcome: "completed",
+                      attributes: {
+                        "skiplane.workflow.id": fenced.value.child_id ?? "",
+                        "skiplane.workflow.step.key": key,
+                      },
+                    }
+                  : { outcome: "lease_lost" },
+            )
+          : await invoke(null),
       );
       this.steps.set(key, row);
       this.progressed = true;

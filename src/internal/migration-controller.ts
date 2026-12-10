@@ -23,6 +23,8 @@ export const CORE_SCHEMA_VERSION = 3;
 export const SCHEDULES_SCHEMA_VERSION = 4;
 /** Schema version `workflows` need (workflow, step and signal tables). */
 export const WORKFLOWS_SCHEMA_VERSION = 5;
+/** Schema version `telemetry` needs (the `trace_context` columns). */
+export const TELEMETRY_SCHEMA_VERSION = 6;
 
 export function resolveTableNames(options: {
   tableName?: string;
@@ -41,7 +43,7 @@ export interface MigrationStatus {
   currentVersion: number;
   /**
    * Version this instance needs: the job queue needs 3, `schedules` need 4,
-   * `workflows` need 5.
+   * `workflows` need 5, `telemetry` needs 6.
    * The CLI requires every migration this build ships.
    */
   requiredVersion: number;
@@ -442,6 +444,16 @@ function buildMigrations(tableName: string): Migration[] {
         `CREATE UNIQUE INDEX ${idx("wf_sig_dedupe_idx")}
           ON ${wsig} (workflow_id, name, dedupe_key)
           WHERE dedupe_key IS NOT NULL`,
+      ],
+    },
+    // Only instances with `telemetry` require it (TELEMETRY_SCHEMA_VERSION).
+    // Nullable, no default: a catalog-only change, no table rewrite.
+    {
+      id: 6,
+      name: "add_trace_context",
+      statements: [
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
+        `ALTER TABLE ${w} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
       ],
     },
   ];

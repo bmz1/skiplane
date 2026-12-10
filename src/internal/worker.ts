@@ -8,6 +8,7 @@ import {
   StalledJobError,
   WorkflowCancelledError,
 } from "../errors.js";
+import type { SkiplaneTelemetry, TelemetryResult } from "../telemetry.js";
 import type { Backoff, Job } from "../types.js";
 import type { SafeEmitter } from "./emitter.js";
 import type { Notifier } from "./notifier.js";
@@ -52,6 +53,7 @@ export interface WorkerConfig {
   notifier?: Notifier;
   /** Ticks this instance's schedules from the poll loop. */
   scheduler?: Scheduler;
+  telemetry?: SkiplaneTelemetry;
   externalSignal?: AbortSignal;
   onStop?: () => void;
   /** Workflow names this worker runs, sharing its slots with jobs. */
@@ -71,7 +73,7 @@ interface RunningJob {
    * measured from when the claim or last successful renewal was *sent*.
    */
   leaseExpiresAt: number;
-  promise: Promise<void>;
+  promise: Promise<unknown>;
 }
 
 type Outcome =
@@ -486,7 +488,31 @@ export class Worker implements AsyncDisposable {
       });
   }
 
-  private async process(row: JobRow, entry: RunningJob): Promise<void> {
+  private process(row: JobRow, entry: RunningJob): Promise<unknown> {
+    const telemetry = this.config.telemetry;
+    if (!telemetry) {
+      return this.execute(row, entry);
+    }
+    const scope = telemetry.processJob(
+      PgQueueStore.toJob(row),
+      row.trace_context ?? null,
+    );
+    return scope
+      .run(() => this.execute(row, entry))
+      .then(
+        (result) => scope.end(result),
+        (error: unknown) => {
+          scope.end({ outcome: "failed", error });
+          throw error;
+        },
+      );
+  }
+
+  /** Runs one attempt and persists its outcome; returns how it ended. */
+  private async execute(
+    row: JobRow,
+    entry: RunningJob,
+  ): Promise<TelemetryResult> {
     const { events, store } = this.config;
     const definition = this.config.definitions.get(row.kind);
     const raw = PgQueueStore.toJob(row);
@@ -499,7 +525,7 @@ export class Worker implements AsyncDisposable {
         lastError: null,
         countAttempt: false,
       });
-      return;
+      return { outcome: "interrupted" };
     }
 
     let job: Job;
@@ -512,8 +538,7 @@ export class Worker implements AsyncDisposable {
         : raw;
     } catch (error) {
       // A payload that does not match the schema will never succeed.
-      await this.persistFailure(lease, raw, error, false);
-      return;
+      return this.persistFailure(lease, raw, error, false);
     }
 
     events.emit("jobStarted", { job });
@@ -567,7 +592,7 @@ export class Worker implements AsyncDisposable {
         },
         durationMs,
       });
-      return;
+      return { outcome: "completed" };
     }
 
     if (outcome.type === "returned" && isJobResult(outcome.value)) {
@@ -590,6 +615,7 @@ export class Worker implements AsyncDisposable {
         delayMs: result.delayMs,
         reason: result.reason,
         countAttempt: result.countAttempt,
+        outcome: "retry",
       });
     }
 
@@ -606,6 +632,7 @@ export class Worker implements AsyncDisposable {
         delayMs: 0,
         reason: "Interrupted by worker shutdown",
         countAttempt: false,
+        outcome: "interrupted",
       });
     }
 
@@ -620,8 +647,9 @@ export class Worker implements AsyncDisposable {
     }
     const backoff = definition.backoff ?? this.config.defaultBackoff;
     const lastError = serializeError(error);
+    const delayMs = Math.max(0, backoff(row.attempts));
     const persisted = await store.reschedule(lease, {
-      delayMs: Math.max(0, backoff(row.attempts)),
+      delayMs,
       lastError,
       countAttempt: true,
     });
@@ -634,13 +662,23 @@ export class Worker implements AsyncDisposable {
       willRetry: true,
       payloadDecoded: true,
     });
+    return {
+      outcome: "retry",
+      error,
+      attributes: { "skiplane.retry.delay_ms": delayMs },
+    };
   }
 
   private async persistRetry(
     lease: Lease,
     job: Job,
-    options: { delayMs: number; reason: string | null; countAttempt: boolean },
-  ): Promise<void> {
+    options: {
+      delayMs: number;
+      reason: string | null;
+      countAttempt: boolean;
+      outcome: "retry" | "interrupted";
+    },
+  ): Promise<TelemetryResult> {
     const persisted = await this.config.store.reschedule(lease, {
       delayMs: options.delayMs,
       lastError: options.reason,
@@ -659,6 +697,10 @@ export class Worker implements AsyncDisposable {
       delayMs: options.delayMs,
       reason: options.reason,
     });
+    return {
+      outcome: options.outcome,
+      attributes: { "skiplane.retry.delay_ms": options.delayMs },
+    };
   }
 
   private async persistFailure(
@@ -666,7 +708,7 @@ export class Worker implements AsyncDisposable {
     job: Job,
     error: unknown,
     payloadDecoded = true,
-  ): Promise<void> {
+  ): Promise<TelemetryResult> {
     const lastError = serializeError(error);
     if (!(await this.config.store.fail(lease, lastError))) {
       return this.leaseLost(lease);
@@ -677,13 +719,15 @@ export class Worker implements AsyncDisposable {
       willRetry: false,
       payloadDecoded,
     });
+    return { outcome: "failed", error };
   }
 
-  private leaseLost(lease: Lease): void {
+  private leaseLost(lease: Lease): TelemetryResult {
     this.config.events.emit("error", {
       error: new LeaseLostError(
         `Lease lost for job ${lease.id}; its result was discarded because another worker owns it.`,
       ),
     });
+    return { outcome: "lease_lost" };
   }
 }
