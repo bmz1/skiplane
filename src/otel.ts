@@ -5,6 +5,8 @@
  * imports it. Bring your own SDK (e.g. `@opentelemetry/sdk-node`): without a
  * registered provider every span and instrument is a no-op.
  */
+
+import { createRequire } from "node:module";
 import {
   type Attributes,
   type Context,
@@ -26,7 +28,6 @@ import {
   trace,
   type UpDownCounter,
 } from "@opentelemetry/api";
-import { createRequire } from "node:module";
 
 import type {
   EnqueueInfo,
@@ -292,7 +293,9 @@ export function openTelemetry(
           return;
         }
         if (isJob) {
-          m.enqueued.add(info.count, { "skiplane.job.kind": info.name });
+          m.enqueued.add(result.count ?? info.count, {
+            "skiplane.job.kind": info.name,
+          });
         } else {
           m.workflowsStarted.add(info.count, {
             "skiplane.workflow.name": info.name,

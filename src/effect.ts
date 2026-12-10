@@ -617,6 +617,12 @@ export interface SkiplaneService<
     id: string,
   ): Effect.Effect<Option.Option<JobOf<J[number]>>, SkiplaneError>;
   cancel(id: string): Effect.Effect<boolean, SkiplaneError>;
+  /** Re-queues a failed or cancelled job with its attempts reset. */
+  requeue(
+    id: string,
+    options?: { runAt?: Date; delayMs?: number },
+  ): Effect.Effect<boolean, SkiplaneError>;
+  /** @deprecated Use `requeue(id)`. Removed in 3.0. */
   retry(
     id: string,
     options?: { runAt?: Date; delayMs?: number },
@@ -949,8 +955,8 @@ export const make = <
             }
             throw Cause.squash(exit.cause);
           },
-        } as unknown as Parameters<typeof defineCoreJob>[1],
-      );
+        } as never,
+      ) as AnyJobDefinition;
     });
     const coreJobByName = new Map(coreJobs.map((job) => [job.name, job]));
     const coreWorkflowByName = new Map<string, AnyWorkflowDefinition>();
@@ -1174,8 +1180,10 @@ export const make = <
           Effect.map(Option.fromNullishOr),
         ),
       cancel: (id: string) => attempt("cancel", () => client.cancel(id)),
+      requeue: (id: string, opts?: { runAt?: Date; delayMs?: number }) =>
+        attempt("requeue", () => client.requeue(id, opts)),
       retry: (id: string, opts?: { runAt?: Date; delayMs?: number }) =>
-        attempt("retry", () => client.retry(id, opts)),
+        attempt("retry", () => client.requeue(id, opts)),
       prune: (
         opts: Parameters<Skiplane<readonly AnyJobDefinition[]>["prune"]>[0],
       ) => attempt("prune", () => client.prune(opts as never)),

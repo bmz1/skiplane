@@ -219,6 +219,50 @@ describe("ctx.invokeJob", () => {
     expect(run.output).toBe(4);
   });
 
+  it("invokes a job contract whose handler is registered elsewhere", async () => {
+    const charge = defineJob("charge", {
+      schema: shape<{ cents: number }>(),
+      output: Receipt,
+    });
+    const chargeJob = charge.handle(async (job) => ({
+      total: job.payload.cents / 100,
+      at: "2026-01-01T00:00:00.000Z",
+    }));
+    expectTypeOf<OutputOf<typeof charge>>().toEqualTypeOf<{
+      total: number;
+      at: Date;
+    }>();
+    expectTypeOf<OutputOf<typeof chargeJob>>().toEqualTypeOf<{
+      total: number;
+      at: Date;
+    }>();
+    if (Math.random() > 2) {
+      // @ts-expect-error: the handler must return the output schema's input
+      charge.handle(async () => ({ total: "x" }));
+    }
+    const wf = defineWorkflow("checkout", {
+      handler: async (_run, ctx) => {
+        const receipt = await ctx.invokeJob("charge", charge, { cents: 250 });
+        expectTypeOf(receipt).toEqualTypeOf<{ total: number; at: Date }>();
+        return receipt.at instanceof Date ? receipt.total : -1;
+      },
+    });
+    const table = tableName();
+    const orchestrator = makeSkiplane({
+      jobs: [charge],
+      workflows: [wf],
+      tableName: table,
+    });
+    const payments = makeSkiplane({ jobs: [chargeJob], tableName: table });
+    orchestrator.work({ workflows: ["checkout"] });
+    payments.work();
+    const { id } = await orchestrator.workflows.start(wf, undefined);
+    const run = await orchestrator.workflows.waitForResult(id, {
+      timeoutMs: 5000,
+    });
+    expect(run.output).toBe(2.5);
+  });
+
   it("throws WorkflowStepError when the job fails for good, for a saga to compensate", async () => {
     const flaky = defineJob("flaky", {
       maxAttempts: 2,

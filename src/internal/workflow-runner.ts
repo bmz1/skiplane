@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import type { PoolClient } from "pg";
 
-import { type AnyJobDefinition, isJobResult } from "../define-job.js";
+import { type AnyJobContract, contractOf, isJobResult } from "../define-job.js";
 import {
   DuplicateStepKeyError,
   JobFailedError,
@@ -86,7 +86,7 @@ export interface WorkflowRunnerConfig {
   store: PgWorkflowStore;
   definitions: ReadonlyMap<string, AnyWorkflowDefinition>;
   /** Job kinds `ctx.invokeJob` may start. */
-  jobs: ReadonlyMap<string, AnyJobDefinition>;
+  jobs: ReadonlyMap<string, AnyJobContract>;
   jobStore: PgQueueStore;
   /** Ensures schema version 7 before the first `ctx.invokeJob`. */
   ensureChildJobs: () => Promise<void>;
@@ -1222,13 +1222,17 @@ class Turn {
 
   private async invokeJob(
     key: string,
-    job: AnyJobDefinition,
+    job: AnyJobContract,
     payload: unknown,
     options: InvokeJobOptions = {},
   ): Promise<OpResult<unknown>> {
     const runner = this.o.runner;
     const registered = runner.jobs.get(job.name);
-    if (!registered || registered !== job) {
+    // A contract and its `.handle()` result name the same kind.
+    if (
+      !registered ||
+      (registered !== job && contractOf(registered) !== contractOf(job))
+    ) {
       throw new Error(
         `Job "${job.name}" is not registered with this Skiplane.`,
       );

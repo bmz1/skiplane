@@ -156,6 +156,27 @@ defineJob("kind.name", {
 });
 ```
 
+Leave out `handler` to get a **contract**: the name, schema and options,
+without the handler or its dependencies. Producers (a web app that only
+enqueues) import the contract; the worker attaches the handler with
+`.handle(fn)`. Both are typed the same, and either can be passed to `enqueue`
+on either instance.
+
+```ts
+// jobs/contracts.ts: safe to import anywhere
+export const sendEmail = defineJob("email.send", { schema: Email, maxAttempts: 5 });
+export const buildReport = defineJob<"report.build", { accountId: string }>("report.build"); // no schema: pass the payload type
+
+// web: enqueue only
+const producer = new Skiplane({ pool, jobs: [sendEmail, buildReport] });
+await producer.enqueue(sendEmail, { to: "a@b.c" });
+
+// worker/index.ts: only the worker imports handler code
+const sendEmailJob = sendEmail.handle(async (job, { signal }) => mailer.send(job.payload, { signal }));
+const consumer = new Skiplane({ pool, jobs: [sendEmailJob, buildReport] });
+consumer.work(); // runs the kinds with a handler; `kinds: ["report.build"]` is a type error
+```
+
 ### Handler outcomes
 
 A handler tells Skiplane what happened through how it finishes:
@@ -185,8 +206,8 @@ stateDiagram-v2
     processing --> completed: resolve
     processing --> queued: retry() · throw (attempts left) · shutdown · lease expired
     processing --> failed: fail() · throw or lease expired (no attempts left) · invalid payload
-    failed --> queued: retry(id)
-    cancelled --> queued: retry(id)
+    failed --> queued: requeue(id)
+    cancelled --> queued: requeue(id)
     completed --> [*]: prune()
     failed --> [*]: prune()
     cancelled --> [*]: prune()
@@ -366,8 +387,14 @@ await skiplane.enqueue(job, payload, { runAt: new Date("2027-01-01T00:00:00Z") }
 await skiplane.enqueue(job, payload, { delayMs: 15 * 60_000 }); // uses the database clock, so app/DB clock skew doesn't matter
 await skiplane.enqueue(job, payload, { priority: 100 });        // jump the line
 
-// One INSERT for any number of jobs of one kind:
+// One INSERT for any number of jobs of one kind, with shared options:
 const ids = await skiplane.enqueueMany(sendWelcomeEmail, users.map((u) => ({ userId: u.id, email: u.email })));
+
+// One INSERT for jobs of any kinds, each with its own options, dedupeKey included:
+const results = await skiplane.enqueueBatch([
+  { job: sendWelcomeEmail, payload: { userId, email }, dedupeKey: `welcome:${userId}` },
+  { job: "report.build", payload: { accountId }, delayMs: 60_000, priority: 10 },
+]); // [{ id, deduplicated }, …] in item order
 ```
 
 Ordering is `priority DESC`, then `available_at`, then `created_at`.
@@ -400,6 +427,15 @@ until you prune them. Pruning deletes in batches to avoid long locks.
 ```ts
 await skiplane.prune({ olderThanMs: 7 * 86_400_000 });                      // completed + cancelled
 await skiplane.prune({ olderThanMs: 30 * 86_400_000, statuses: ["failed"] });
+```
+
+Or let workers do it: with `retention`, every instance that has a worker
+running prunes each status on its own window (by `finishedAt`) every
+`intervalMs` (default 5 minutes). A status you leave out is kept forever.
+
+```ts
+const DAY = 86_400_000;
+new Skiplane({ pool, jobs, retention: { completedMs: 7 * DAY, cancelledMs: 7 * DAY, failedMs: 30 * DAY } });
 ```
 
 Or skip storage for high-volume jobs with `removeOnComplete: true`.
@@ -575,7 +611,10 @@ stored on the job (`getJob(id).output`, `jobCompleted`) and needs schema
 version 7. Kinds without `output` ignore the return value as before, except
 when a workflow invokes them: the parent gets it as JSON. `invokeJob` doesn't
 care which process runs the job: a worker pool that runs only that kind (and
-declares no workflows) wakes the parent when the job finishes.
+declares no workflows) wakes the parent when the job finishes. A job contract
+(`defineJob` without a handler) can carry the `output` schema too, so the
+orchestrating process can `invokeJob(key, contract, payload)` without
+importing the handler; register `contract.handle(fn)` where the job runs.
 
 Workflow options (`defineWorkflow(name, { … })`): `schema`, `output`,
 `maxAttempts` (consecutive failed turns before the run fails; progress resets
@@ -739,7 +778,7 @@ new NodeSDK({ /* exporters, instrumentations */ }).start(); // before Skiplane r
 const skiplane = new Skiplane({ pool, jobs, workflows, telemetry: openTelemetry() });
 ```
 
-The trace context active when you call `enqueue`, `enqueueMany`,
+The trace context active when you call `enqueue`, `enqueueMany`, `enqueueBatch`,
 `triggerSchedule` or `workflows.start` is stored with the job (W3C
 `traceparent`, plus `baggage` if your propagator writes it). The worker that
 claims the job continues that trace, so one trace reads
@@ -750,7 +789,7 @@ nests under it.
 
 | Span | Kind | Around |
 | --- | --- | --- |
-| `enqueue <kind>` | producer | `enqueue`, `enqueueMany` (one span per batch), `triggerSchedule` |
+| `enqueue <kind>` | producer | `enqueue`, `enqueueMany` (one span per batch), `enqueueBatch` (one span per kind in the batch), `triggerSchedule` |
 | `process <kind>` | consumer | one attempt: decoding, the handler, persisting the outcome. Each retry is a new span with the same parent. |
 | `start <workflow>` | producer | `workflows.start`, and `ctx.invokeWorkflow` inside a parent workflow |
 | `run <workflow>` | consumer | one turn (replay) of a workflow, until it completes, suspends or fails |
@@ -893,7 +932,7 @@ With `autoMigrate: false` the schema is only read; see
 
 | Option | Default | |
 | --- | --- | --- |
-| `jobs` | `[]` | Job definitions; names must be unique. |
+| `jobs` | `[]` | Job definitions or contracts (`defineJob` without `handler`); names must be unique. |
 | `workflows` | `[]` | Workflow definitions; see [Durable workflows](#durable-workflows). |
 | `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`, or `{ name, workflow, input?, cron, … }` to start a workflow. See [Cron schedules](#recipes). |
 | `pool` | – | Your `pg.Pool`. Skiplane never ends a pool you pass in. |
@@ -907,6 +946,7 @@ With `autoMigrate: false` the schema is only read; see
 | `pollIntervalMs` | `1_000` | Fallback wake-up. New jobs are normally picked up through `NOTIFY`. |
 | `listen` | `true` | Uses one pool connection while workers run. See the [FAQ](#faq) about PgBouncer. |
 | `telemetry` | – | `openTelemetry()` from `skiplane/otel`. Needs schema version 6. See [OpenTelemetry](#opentelemetry). |
+| `retention` | off | `{ completedMs?, failedMs?, cancelledMs?, intervalMs? }`: prune finished jobs while a worker runs. See [Cleanup](#recipes). |
 
 ### Methods
 
@@ -914,11 +954,12 @@ With `autoMigrate: false` the schema is only read; see
 | --- | --- | --- |
 | `enqueue(job \| name, payload, options?)` | `{ id, deduplicated }` | Options: `runAt`, `delayMs`, `priority`, `maxAttempts`, `dedupeKey`, `client`. |
 | `enqueueMany(job \| name, payloads, options?)` | `string[]` | One `INSERT`. Same options except `dedupeKey`. |
-| `work(options?)` | `Worker` | Options: `kinds`, `workflows`, `concurrency` (default 1, shared by jobs and workflows), `pollIntervalMs`, `signal`. |
+| `enqueueBatch(items, { client? }?)` | `{ id, deduplicated }[]` | One `INSERT` across kinds. Each item is `{ job, payload, ...options }` with every `enqueue` option but `client`. |
+| `work(options?)` | `Worker` | Runs the registered kinds that have a handler. Options: `kinds`, `workflows`, `concurrency` (default 1, shared by jobs and workflows), `pollIntervalMs`, `signal`. |
 | `workflows` | `WorkflowClient` | `start`, `signal`, `get`, `waitForResult`, `cancel`, `prune`, `metrics`. See [Durable workflows](#durable-workflows). |
 | `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema; `output` for kinds with an `output` schema and for workflow children. |
 | `cancel(id)` | `boolean` | `queued` becomes `cancelled`. A workflow waiting on it with `ctx.invokeJob` gets a `WorkflowStepError`. |
-| `retry(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. |
+| `requeue(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. `retry(id)` is a deprecated alias, removed in 3.0. |
 | `prune({ olderThanMs, statuses?, kind?, batchSize? })` | `number` | Statuses default to `completed` and `cancelled`. |
 | `metrics(kind?)` | `QueueMetrics` | Counts by status, `stalled`, `oldestQueuedAt`. One query. |
 | `listSchedules()` | `ScheduleInfo[]` | Every row in the schedules table, with `nextRunAt`, `lastRunAt`, `paused` and `declared`. |
@@ -977,7 +1018,7 @@ is ignored rather than crashing the process.
   back without using an attempt.
 - **Size the pool:** `concurrency` plus 1 for `LISTEN` plus your app's own
   usage. Handlers that use the same pool share it.
-- **Schedule `prune()`** if you keep completed jobs.
+- **Set `retention`** (or schedule `prune()`) if you keep completed jobs.
 - **Alert on `jobFailed` with `willRetry: false`, and on queue lag**
   (`metrics().oldestQueuedAt`, or the `skiplane.job.wait` histogram with
   [OpenTelemetry](#opentelemetry)).

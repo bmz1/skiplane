@@ -14,8 +14,8 @@ import {
   PayloadValidationError,
   retry,
   Skiplane,
-  type StandardSchemaV1,
   StalledJobError,
+  type StandardSchemaV1,
 } from "../src/index.js";
 import { makeSkiplane, row, tableName, wait, waitFor } from "./helpers.js";
 import { testPool } from "./setup.js";
@@ -857,7 +857,7 @@ describe("schema", () => {
 });
 
 describe("admin", () => {
-  it("cancel, retry, prune, metrics", async () => {
+  it("cancel, requeue, prune, metrics", async () => {
     const boom = defineJob("boom", {
       maxAttempts: 1,
       handler: async () => {
@@ -888,8 +888,8 @@ describe("admin", () => {
     expect((await s.metrics("boom")).statusCounts.failed).toBe(1);
     expect(m.stalled).toBe(0);
 
-    expect(await s.retry(failed.id, { delayMs: 60_000 })).toBe(true);
-    expect(await s.retry(ok.id)).toBe(false);
+    expect(await s.requeue(failed.id, { delayMs: 60_000 })).toBe(true);
+    expect(await s.requeue(ok.id)).toBe(false);
     const requeued = await s.getJob(failed.id);
     expect([requeued?.status, requeued?.attempts]).toEqual(["queued", 0]);
 

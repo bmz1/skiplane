@@ -1,6 +1,6 @@
 import type { PoolClient } from "pg";
 
-import type { AnyJobDefinition, InputOf, OutputOf } from "./define-job.js";
+import type { AnyJobContract, InputOf, OutputOf } from "./define-job.js";
 import type { StandardSchemaV1 } from "./internal/standard-schema.js";
 import type { Backoff, FailResult, RetryResult } from "./types.js";
 
@@ -183,7 +183,7 @@ export interface WorkflowContext {
    * `output` schema, else as JSON); throws `WorkflowStepError` if the job
    * fails for good or is cancelled. Needs schema version 7.
    */
-  invokeJob<D extends AnyJobDefinition>(
+  invokeJob<D extends AnyJobContract>(
     key: string,
     job: D,
     payload: InputOf<D>,

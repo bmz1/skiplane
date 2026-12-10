@@ -1,9 +1,13 @@
 import { Pool } from "pg";
 
 import {
+  type AnyJobContract,
   type AnyJobDefinition,
+  contractOf,
   type DefinitionByName,
   exponentialBackoff,
+  type HandledNameOf,
+  hasHandler,
   type InputOf,
   type JobOf,
 } from "./define-job.js";
@@ -44,9 +48,9 @@ import {
   quoteIdentifier,
 } from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
+import { traced } from "./internal/traced.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import { WorkflowRunner } from "./internal/workflow-runner.js";
-import { traced } from "./internal/traced.js";
 import type { SkiplaneTelemetry, TraceCarrier } from "./telemetry.js";
 import type {
   Backoff,
@@ -66,7 +70,7 @@ import type {
  * into the schedules table when the first worker starts; any running worker
  * of any process enqueues each tick once.
  */
-export type Schedule<D extends AnyJobDefinition> = {
+export type Schedule<D extends AnyJobContract> = {
   /** Unique across the table; renaming creates a new schedule. */
   name: string;
   job: D;
@@ -98,7 +102,7 @@ export type Schedule<D extends AnyJobDefinition> = {
   : { payload: InputOf<D> });
 
 /** A `Schedule` for any of `D`'s job kinds. */
-export type ScheduleOf<D extends AnyJobDefinition> = D extends AnyJobDefinition
+export type ScheduleOf<D extends AnyJobContract> = D extends AnyJobContract
   ? Schedule<D>
   : never;
 
@@ -148,7 +152,7 @@ export interface ScheduleInfo {
 }
 
 export interface SkiplaneOptions<
-  J extends readonly AnyJobDefinition[],
+  J extends readonly AnyJobContract[],
   W extends readonly AnyWorkflowDefinition[] = readonly [],
 > {
   /** Every job kind this instance can enqueue or run. Names must be unique. */
@@ -203,6 +207,12 @@ export interface SkiplaneOptions<
    * that enqueued it. Requires schema version 6. Default: off, at no cost.
    */
   telemetry?: SkiplaneTelemetry;
+  /**
+   * Prune finished jobs automatically while a worker runs, e.g.
+   * `{ completedMs: 7 * DAY, failedMs: 30 * DAY }`. Default: off, keep
+   * everything (or call `prune()` yourself).
+   */
+  retention?: RetentionOptions;
 }
 
 export interface EnqueueOptions {
@@ -223,6 +233,30 @@ export interface EnqueueOptions {
    * transaction. The job (and its NOTIFY) only exists if you COMMIT.
    */
   client?: Queryable;
+}
+
+/**
+ * One job in `enqueueBatch`: its kind (the name, the definition or its
+ * contract), payload and its own enqueue options.
+ */
+export type EnqueueBatchItem<J extends readonly AnyJobContract[]> = {
+  [N in Names<J>]: {
+    job: N | (AnyJobContract & { readonly name: N });
+    payload: InputOf<DefinitionByName<Defs<J>, N>>;
+  } & Omit<EnqueueOptions, "client">;
+}[Names<J>];
+
+/**
+ * Deletes finished jobs in the background while this instance has a worker
+ * running. Each status is kept for its window, by `finishedAt`; leave a
+ * status out to keep its jobs forever.
+ */
+export interface RetentionOptions {
+  completedMs?: number;
+  failedMs?: number;
+  cancelledMs?: number;
+  /** How often to prune. Default 5 minutes. */
+  intervalMs?: number;
 }
 
 export interface EnqueueResult {
@@ -253,7 +287,7 @@ export interface WorkOptions<
 }
 
 type AnySchedule =
-  | ScheduleOf<AnyJobDefinition>
+  | ScheduleOf<AnyJobContract>
   | WorkflowScheduleOf<AnyWorkflowDefinition>;
 
 /** @internal Used by `skiplane/effect` after `Schema.encodeEffect` already validated. */
@@ -261,8 +295,12 @@ export const SKIP_ENQUEUE_VALIDATION = Symbol("skiplane.skipEnqueueValidation");
 
 export type { Worker };
 
-type Defs<J extends readonly AnyJobDefinition[]> = J[number];
-type Names<J extends readonly AnyJobDefinition[]> = Defs<J>["name"];
+type Defs<J extends readonly AnyJobContract[]> = J[number];
+type Names<J extends readonly AnyJobContract[]> = Defs<J>["name"];
+/** A registered kind, or a contract for one (e.g. imported by a producer). */
+type Enqueueable<J extends readonly AnyJobContract[]> = AnyJobContract & {
+  readonly name: Names<J>;
+};
 type WorkflowNames<W extends readonly AnyWorkflowDefinition[]> =
   W[number]["name"];
 
@@ -294,7 +332,7 @@ export type SkiplaneEvents<TJob extends Job> = {
  * ```
  */
 export class Skiplane<
-  const J extends readonly AnyJobDefinition[] = readonly [],
+  const J extends readonly AnyJobContract[] = readonly [],
   const W extends readonly AnyWorkflowDefinition[] = readonly [],
 > implements AsyncDisposable
 {
@@ -316,10 +354,13 @@ export class Skiplane<
   private readonly scheduler?: Scheduler;
   private readonly schedulesTable: string;
   private readonly schedulesMigrations: MigrationController;
-  private readonly definitions = new Map<string, AnyJobDefinition>();
+  private readonly definitions = new Map<string, AnyJobContract>();
   private readonly events = new SafeEmitter<WorkerEvents>();
   private readonly telemetry?: SkiplaneTelemetry;
   private readonly workers = new Set<Worker>();
+  private readonly retention?: ResolvedRetention;
+  private retentionTimer?: NodeJS.Timeout;
+  private retentionRun?: Promise<void>;
   private closePromise?: Promise<void>;
   private closed = false;
   private readonly settings: {
@@ -391,6 +432,7 @@ export class Skiplane<
       ),
     };
     this.telemetry = options.telemetry;
+    this.retention = resolveRetention(options.retention);
     const traced = this.telemetry !== undefined;
     this.store = new PgQueueStore(this.pool, tableName, traced);
     this.schedulesTable = quoteIdentifier(schedulesTableName(tableName));
@@ -520,7 +562,7 @@ export class Skiplane<
     return this.migrations.verifyNow();
   }
 
-  public enqueue<D extends Defs<J>>(
+  public enqueue<D extends Enqueueable<J>>(
     job: D,
     payload: InputOf<D>,
     options?: EnqueueOptions,
@@ -531,7 +573,7 @@ export class Skiplane<
     options?: EnqueueOptions,
   ): Promise<EnqueueResult>;
   public async enqueue(
-    job: AnyJobDefinition | string,
+    job: AnyJobContract | string,
     payload: unknown,
     options: EnqueueOptions = {},
   ): Promise<EnqueueResult> {
@@ -563,7 +605,7 @@ export class Skiplane<
   }
 
   private async insertOne(
-    definition: AnyJobDefinition,
+    definition: AnyJobContract,
     row: NewJob,
     options: EnqueueOptions,
   ): Promise<EnqueueResult> {
@@ -592,7 +634,7 @@ export class Skiplane<
   }
 
   /** Inserts many jobs of one kind in a single round trip. */
-  public enqueueMany<D extends Defs<J>>(
+  public enqueueMany<D extends Enqueueable<J>>(
     job: D,
     payloads: readonly InputOf<D>[],
     options?: Omit<EnqueueOptions, "dedupeKey">,
@@ -603,7 +645,7 @@ export class Skiplane<
     options?: Omit<EnqueueOptions, "dedupeKey">,
   ): Promise<string[]>;
   public async enqueueMany(
-    job: AnyJobDefinition | string,
+    job: AnyJobContract | string,
     payloads: readonly unknown[],
     options: Omit<EnqueueOptions, "dedupeKey"> = {},
   ): Promise<string[]> {
@@ -635,21 +677,166 @@ export class Skiplane<
     return ids;
   }
 
+  /**
+   * Inserts jobs of any registered kinds in one round trip, each with its own
+   * options (`dedupeKey`, `priority`, `runAt`, …). Returns one result per
+   * item, in order; a deduplicated item carries the active job's id, as with
+   * `enqueue`. With `client`, the whole batch joins your transaction.
+   *
+   * ```ts
+   * await skiplane.enqueueBatch([
+   *   { job: sendEmail, payload: { to: "a@b.c" }, dedupeKey: "welcome:a" },
+   *   { job: "report.build", payload: { accountId }, delayMs: 60_000 },
+   * ]);
+   * ```
+   */
+  public async enqueueBatch(
+    items: readonly EnqueueBatchItem<J>[],
+    options: { client?: Queryable } = {},
+  ): Promise<EnqueueResult[]> {
+    this.assertOpen("enqueueBatch");
+    if (items.length === 0) {
+      return [];
+    }
+    const prepared = await Promise.all(
+      items.map(async (item) => {
+        const { job, payload, ...itemOptions } = item as {
+          job: AnyJobContract | string;
+          payload: unknown;
+        } & EnqueueOptions;
+        const definition = this.resolve(job);
+        return this.prepare(definition, payload, itemOptions);
+      }),
+    );
+    await this.ensureMigrations();
+    const telemetry = this.telemetry;
+    if (!telemetry) {
+      return this.insertBatch(prepared, options.client);
+    }
+    // One producer span per kind, as `enqueueMany` would make, each counting
+    // only the rows of its kind that were actually inserted.
+    const byKind = new Map<string, number[]>();
+    prepared.forEach((row, index) => {
+      const indexes = byKind.get(row.kind) ?? [];
+      indexes.push(index);
+      byKind.set(row.kind, indexes);
+    });
+    const scopes = [...byKind].map(([kind, indexes]) => ({
+      indexes,
+      scope: telemetry.enqueue({
+        type: "job",
+        name: kind,
+        operation: "enqueueBatch",
+        count: indexes.length,
+      }),
+    }));
+    for (const { indexes, scope } of scopes) {
+      for (const index of indexes) {
+        prepared[index] = {
+          ...(prepared[index] as NewJob),
+          traceContext: scope.carrier,
+        };
+      }
+    }
+    let results: EnqueueResult[];
+    try {
+      results = await (scopes[0] as (typeof scopes)[number]).scope.run(() =>
+        this.insertBatch(prepared, options.client),
+      );
+    } catch (error) {
+      for (const { scope } of scopes) scope.end({ outcome: "failed", error });
+      throw error;
+    }
+    for (const { indexes, scope } of scopes) {
+      const inserted = indexes.filter(
+        (index) => !(results[index] as EnqueueResult).deduplicated,
+      ).length;
+      scope.end({
+        outcome: inserted > 0 ? "completed" : "deduplicated",
+        count: inserted,
+      });
+    }
+    return results;
+  }
+
+  private async insertBatch(
+    rows: readonly NewJob[],
+    client: Queryable | undefined,
+  ): Promise<EnqueueResult[]> {
+    const results: (EnqueueResult | undefined)[] = new Array(rows.length);
+    let pending = rows.map((_, index) => index);
+    // A dedupe hit can race with the existing job finishing: try again.
+    for (let attempt = 0; attempt < 3 && pending.length > 0; attempt += 1) {
+      const batch = pending.map((index) => rows[index] as NewJob);
+      const { ids, inserted } = await this.store.insert(batch, client);
+      const missed: number[] = [];
+      pending.forEach((index, i) => {
+        const id = ids[i] as string;
+        if (inserted.has(id)) {
+          results[index] = { id, deduplicated: false };
+        } else if ((rows[index] as NewJob).dedupeKey === null) {
+          throw new DuplicateJobError(`Job ${id} could not be inserted.`);
+        } else {
+          missed.push(index);
+        }
+      });
+      pending = missed;
+      if (missed.length === 0) {
+        break;
+      }
+      const existing = await this.store.findActiveByDedupeKeys(
+        missed.map((index) => {
+          const row = rows[index] as NewJob;
+          return { kind: row.kind, dedupeKey: row.dedupeKey as string };
+        }),
+        client,
+      );
+      pending = [];
+      for (const index of missed) {
+        const row = rows[index] as NewJob;
+        const id = existing.get(`${row.kind}\0${row.dedupeKey}`);
+        if (id) {
+          results[index] = { id, deduplicated: true };
+        } else {
+          pending.push(index);
+        }
+      }
+    }
+    if (pending.length > 0) {
+      const row = rows[pending[0] as number] as NewJob;
+      throw new DuplicateJobError(
+        `Could not enqueue ${row.kind} with dedupeKey ${row.dedupeKey}.`,
+      );
+    }
+    return results as EnqueueResult[];
+  }
+
   /** Starts a worker. Call several times for different kinds/concurrency. */
-  public work(options: WorkOptions<Names<J>, WorkflowNames<W>> = {}): Worker {
+  public work(
+    options: WorkOptions<HandledNameOf<Defs<J>>, WorkflowNames<W>> = {},
+  ): Worker {
     this.assertOpen("work");
     const onlyWorkflows =
       options.kinds === undefined && options.workflows !== undefined;
     const onlyKinds =
       options.workflows === undefined && options.kinds !== undefined;
+    const handled = new Map<string, AnyJobDefinition>();
+    for (const [name, definition] of this.definitions) {
+      if (hasHandler(definition)) handled.set(name, definition);
+    }
     const kinds: readonly string[] =
-      options.kinds ?? (onlyWorkflows ? [] : [...this.definitions.keys()]);
+      options.kinds ?? (onlyWorkflows ? [] : [...handled.keys()]);
     const workflowNames: readonly string[] =
       options.workflows ??
       (onlyKinds ? [] : [...this.workflowDefinitions.keys()]);
     for (const kind of kinds) {
       if (!this.definitions.has(kind)) {
         throw new Error(`Unknown job kind: ${kind}`);
+      }
+      if (!handled.has(kind)) {
+        throw new Error(
+          `Job "${kind}" has no handler: register \`${kind}\`'s \`.handle(fn)\` result to run it.`,
+        );
       }
     }
     for (const name of workflowNames) {
@@ -658,12 +845,16 @@ export class Skiplane<
       }
     }
     if (kinds.length === 0 && workflowNames.length === 0) {
-      throw new Error("A worker needs at least one job kind or workflow.");
+      throw new Error(
+        this.definitions.size > handled.size && handled.size === 0
+          ? "A worker needs at least one job kind or workflow, and none of the registered jobs has a handler."
+          : "A worker needs at least one job kind or workflow.",
+      );
     }
 
     const worker = new Worker({
       store: this.store,
-      definitions: this.definitions,
+      definitions: handled,
       kinds,
       concurrency: clampInt("concurrency", options.concurrency, 1, 1, MAX_INT4),
       pollIntervalMs: clampInt(
@@ -696,10 +887,14 @@ export class Skiplane<
       externalSignal: options.signal,
       onStop: () => {
         this.workers.delete(worker);
+        if (this.workers.size === 0) {
+          this.stopRetention();
+        }
       },
     });
     if (!options.signal?.aborted) {
       this.workers.add(worker);
+      this.startRetention();
     }
     return worker;
   }
@@ -727,12 +922,34 @@ export class Skiplane<
     return this.store.cancel(id);
   }
 
-  /** Re-queues a failed or cancelled job with its attempts reset. */
+  /**
+   * Re-queues a failed or cancelled job with its attempts reset. False if the
+   * job is not (or no longer) failed or cancelled.
+   */
+  public async requeue(
+    id: string,
+    options: { runAt?: Date; delayMs?: number } = {},
+  ): Promise<boolean> {
+    return this.requeueAs("requeue", id, options);
+  }
+
+  /**
+   * @deprecated Use `requeue(id)`. Renamed so it isn't confused with the
+   * `retry()` result a handler returns. Removed in 3.0.
+   */
   public async retry(
     id: string,
     options: { runAt?: Date; delayMs?: number } = {},
   ): Promise<boolean> {
-    this.assertOpen("retry");
+    return this.requeueAs("retry", id, options);
+  }
+
+  private async requeueAs(
+    operation: string,
+    id: string,
+    options: { runAt?: Date; delayMs?: number },
+  ): Promise<boolean> {
+    this.assertOpen(operation);
     if (options.runAt && options.delayMs !== undefined) {
       throw new Error("Pass either runAt or delayMs, not both.");
     }
@@ -984,6 +1201,8 @@ export class Skiplane<
     this.closed = true;
     this.closePromise ??= (async () => {
       await Promise.all([...this.workers].map((worker) => worker.stop()));
+      this.stopRetention();
+      await this.retentionRun;
       await this.notifier?.close();
       if (this.ownsPool && !this.pool.ended) {
         await this.pool.end();
@@ -996,23 +1215,69 @@ export class Skiplane<
     return this.close();
   }
 
+  private startRetention(): void {
+    const retention = this.retention;
+    if (!retention || this.retentionTimer) {
+      return;
+    }
+    const tick = () => {
+      if (this.retentionRun) {
+        return;
+      }
+      this.retentionRun = this.pruneForRetention(retention)
+        .catch((error: unknown) => this.events.emit("error", { error }))
+        .finally(() => {
+          this.retentionRun = undefined;
+        });
+    };
+    this.retentionTimer = setInterval(tick, retention.intervalMs);
+    this.retentionTimer.unref();
+    tick();
+  }
+
+  private stopRetention(): void {
+    clearInterval(this.retentionTimer);
+    this.retentionTimer = undefined;
+  }
+
+  private async pruneForRetention(retention: ResolvedRetention): Promise<void> {
+    await this.ensureMigrations();
+    for (const { status, ms } of retention.statuses) {
+      if (this.closed) {
+        return;
+      }
+      await this.store.prune({
+        olderThanMs: ms,
+        statuses: [status],
+        kind: null,
+        batchSize: 10_000,
+      });
+    }
+  }
+
   private assertOpen(operation: string): void {
     if (this.closed) {
       throw new Error(`Cannot call ${operation}() after close().`);
     }
   }
 
-  private resolve(job: AnyJobDefinition | string): AnyJobDefinition {
+  private resolve(job: AnyJobContract | string): AnyJobContract {
     const name = typeof job === "string" ? job : job.name;
     const definition = this.definitions.get(name);
-    if (!definition || (typeof job !== "string" && definition !== job)) {
+    // A contract and its `.handle()` result name the same kind.
+    if (
+      !definition ||
+      (typeof job !== "string" &&
+        definition !== job &&
+        contractOf(definition) !== contractOf(job))
+    ) {
       throw new Error(`Job "${name}" is not registered with this Skiplane.`);
     }
     return definition;
   }
 
   private async prepare(
-    definition: AnyJobDefinition,
+    definition: AnyJobContract,
     payload: unknown,
     options: EnqueueOptions,
   ): Promise<NewJob> {
@@ -1073,7 +1338,7 @@ export class Skiplane<
 
   private scheduleTarget(
     schedule: AnySchedule,
-  ): AnyJobDefinition | AnyWorkflowDefinition {
+  ): AnyJobContract | AnyWorkflowDefinition {
     if ("workflow" in schedule && schedule.workflow !== undefined) {
       const name = schedule.workflow.name;
       const definition = this.workflowDefinitions.get(name);
@@ -1084,7 +1349,7 @@ export class Skiplane<
       }
       return definition;
     }
-    return this.resolve((schedule as ScheduleOf<AnyJobDefinition>).job);
+    return this.resolve((schedule as ScheduleOf<AnyJobContract>).job);
   }
 
   /** Checks what can be checked synchronously; payloads are validated before the first sync. */
@@ -1129,7 +1394,7 @@ export class Skiplane<
         timezone,
         payload: workflow
           ? (schedule as WorkflowScheduleOf<AnyWorkflowDefinition>).input
-          : (schedule as ScheduleOf<AnyJobDefinition>).payload,
+          : (schedule as ScheduleOf<AnyJobContract>).payload,
         priority: clampInt(
           "priority",
           schedule.priority,
@@ -1161,7 +1426,7 @@ export class Skiplane<
             schema,
             "workflow" in schedule && schedule.workflow !== undefined
               ? schedule.input
-              : (schedule as ScheduleOf<AnyJobDefinition>).payload,
+              : (schedule as ScheduleOf<AnyJobContract>).payload,
           );
         } catch (error) {
           throw new Error(
@@ -1174,4 +1439,43 @@ export class Skiplane<
       }
     }
   }
+}
+
+interface ResolvedRetention {
+  statuses: { status: "completed" | "failed" | "cancelled"; ms: number }[];
+  intervalMs: number;
+}
+
+function resolveRetention(
+  options: RetentionOptions | undefined,
+): ResolvedRetention | undefined {
+  if (!options) {
+    return undefined;
+  }
+  const statuses: ResolvedRetention["statuses"] = [];
+  for (const [status, value] of [
+    ["completed", options.completedMs],
+    ["failed", options.failedMs],
+    ["cancelled", options.cancelledMs],
+  ] as const) {
+    if (value !== undefined) {
+      statuses.push({
+        status,
+        ms: clampInt(`retention.${status}Ms`, value, 0, 0),
+      });
+    }
+  }
+  if (statuses.length === 0) {
+    return undefined;
+  }
+  return {
+    statuses,
+    intervalMs: clampInt(
+      "retention.intervalMs",
+      options.intervalMs,
+      5 * 60_000,
+      1_000,
+      MAX_TIMER_MS,
+    ),
+  };
 }

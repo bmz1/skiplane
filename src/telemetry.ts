@@ -32,6 +32,11 @@ export type TelemetryOutcome =
 
 export interface TelemetryResult {
   outcome: TelemetryOutcome;
+  /**
+   * Rows actually inserted, when an enqueue inserted fewer than
+   * `EnqueueInfo.count` (some items of a batch were deduplicated).
+   */
+  count?: number;
   error?: unknown;
   attributes?: TelemetryAttributes;
 }
@@ -55,6 +60,7 @@ export interface EnqueueInfo {
   operation:
     | "enqueue"
     | "enqueueMany"
+    | "enqueueBatch"
     | "triggerSchedule"
     | "start"
     | "invokeWorkflow"

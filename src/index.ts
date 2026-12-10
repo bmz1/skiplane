@@ -1,14 +1,17 @@
 export {
+  type AnyJobContract,
   type AnyJobDefinition,
   defineJob,
   exponentialBackoff,
   fail,
   type InputOf,
+  type JobContract,
   type JobDefinition,
   type JobOf,
   type OutputOf,
   type PayloadOf,
   retry,
+  type UnhandledJob,
 } from "./define-job.js";
 export { defineWorkflow } from "./define-workflow.js";
 export {
@@ -39,8 +42,10 @@ export {
   type WorkflowEvents,
 } from "./internal/workflow-runner.js";
 export {
+  type EnqueueBatchItem,
   type EnqueueOptions,
   type EnqueueResult,
+  type RetentionOptions,
   type Schedule,
   type ScheduleInfo,
   type ScheduleOf,
