@@ -238,6 +238,41 @@ describe("openTelemetry", () => {
     expect(enqueued?.dataPoints[0]?.value).toBe(3);
   });
 
+  it("enqueueBatch makes one producer span per kind and counts only inserted rows", async () => {
+    const a = defineJob("batch.a", { handler: async () => {} });
+    const b = defineJob("batch.b", { handler: async () => {} });
+    const table = tableName();
+    const s = makeSkiplane({
+      jobs: [a, b],
+      tableName: table,
+      telemetry: telemetry(),
+    });
+    await s.enqueue(a, undefined, { dedupeKey: "taken" });
+    const results = await s.enqueueBatch([
+      { job: a, payload: undefined },
+      { job: a, payload: undefined, dedupeKey: "taken" },
+      { job: b, payload: undefined },
+    ]);
+    const [spanA] = named("enqueue batch.a").filter(
+      (sp) => sp.attributes["messaging.operation.name"] === "enqueueBatch",
+    );
+    const [spanB] = named("enqueue batch.b");
+    expect(spanA?.attributes["messaging.batch.message_count"]).toBe(2);
+    expect(spanB?.attributes["skiplane.outcome"]).toBe("completed");
+    const stored = await row(table, results[2]?.id ?? "");
+    expect(stored.trace_context.traceparent).toContain(
+      spanB?.spanContext().traceId,
+    );
+    const enqueued = await metric("skiplane.job.enqueued");
+    const byKind = Object.fromEntries(
+      (enqueued?.dataPoints ?? []).map((p) => [
+        p.attributes["skiplane.job.kind"],
+        p.value,
+      ]),
+    );
+    expect(byKind).toEqual({ "batch.a": 2, "batch.b": 1 }); // 1 enqueue + 1 of 2 batched
+  });
+
   it("does not count a deduplicated enqueue", async () => {
     const job = defineJob("dedupe", { handler: async () => {} });
     const s = makeSkiplane({ jobs: [job], telemetry: telemetry() });

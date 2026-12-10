@@ -150,6 +150,27 @@ export class PgQueueStore {
     return result.rows[0]?.id ?? null;
   }
 
+  /** Active job ids by `${kind}\0${dedupeKey}`, for the given pairs. */
+  public async findActiveByDedupeKeys(
+    pairs: readonly { kind: string; dedupeKey: string }[],
+    client: Queryable = this.pool,
+  ): Promise<Map<string, string>> {
+    const result = await client.query<{
+      id: string;
+      kind: string;
+      dedupe_key: string;
+    }>(
+      `SELECT j.id, j.kind, j.dedupe_key
+       FROM unnest($1::text[], $2::text[]) AS p(kind, dedupe_key)
+       JOIN ${this.table} j ON j.kind = p.kind AND j.dedupe_key = p.dedupe_key
+       WHERE j.${ACTIVE}`,
+      [pairs.map((p) => p.kind), pairs.map((p) => p.dedupeKey)],
+    );
+    return new Map(
+      result.rows.map((row) => [`${row.kind}\0${row.dedupe_key}`, row.id]),
+    );
+  }
+
   public async getJob(id: string): Promise<JobRow | null> {
     const result = await this.pool.query<JobRow>(
       `SELECT * FROM ${this.table} WHERE id = $1`,

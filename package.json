@@ -1,6 +1,6 @@
 {
   "name": "skiplane",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Typed PostgreSQL job queue for Node.js: SKIP LOCKED, LISTEN/NOTIFY, leases, cron schedules, Standard Schema.",
   "type": "module",
   "exports": {
