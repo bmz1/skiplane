@@ -20,37 +20,95 @@ export interface JobOptions {
   removeOnComplete?: boolean;
 }
 
-export interface JobDefinition<
+/**
+ * A job kind without its handler: name, schema and options. Enough to
+ * enqueue it, so producers can import it without pulling in handler code.
+ * Attach the handler where jobs run with `contract.handle(fn)`.
+ */
+export interface JobContract<
   TName extends string = string,
   TInput = unknown,
   TPayload = TInput,
 > extends Readonly<JobOptions> {
   readonly name: TName;
   readonly schema?: StandardSchemaV1<TInput, TPayload>;
-  readonly handler: JobHandler<TPayload, TName>;
   /** Type-only carrier for inference; never set at runtime. */
   readonly "~types"?: { input: TInput; payload: TPayload };
 }
 
+/** A job kind with its handler: what a worker needs to run it. */
+export interface JobDefinition<
+  TName extends string = string,
+  TInput = unknown,
+  TPayload = TInput,
+> extends JobContract<TName, TInput, TPayload> {
+  readonly handler: JobHandler<TPayload, TName>;
+}
+
+/** What `defineJob` returns without a `handler`. */
+export interface UnhandledJob<
+  TName extends string = string,
+  TInput = unknown,
+  TPayload = TInput,
+> extends JobContract<TName, TInput, TPayload> {
+  /**
+   * The same job with its handler attached. Register either one with a
+   * `Skiplane`, and enqueue with either: they name the same kind.
+   *
+   * ```ts
+   * export const sendEmailJob = sendEmail.handle(async (job, { signal }) => {
+   *   await mailer.send(job.payload, { signal });
+   * });
+   * ```
+   */
+  handle(
+    handler: JobHandler<TPayload, TName>,
+  ): JobDefinition<TName, TInput, TPayload>;
+}
+
 // biome-ignore lint/suspicious/noExplicitAny: variance escape hatch for collections of definitions
 export type AnyJobDefinition = JobDefinition<any, any, any>;
+// biome-ignore lint/suspicious/noExplicitAny: variance escape hatch for collections of contracts
+export type AnyJobContract = JobContract<any, any, any>;
 
-export type InputOf<D extends AnyJobDefinition> = NonNullable<
+export type InputOf<D extends AnyJobContract> = NonNullable<
   D["~types"]
 >["input"];
-export type PayloadOf<D extends AnyJobDefinition> = NonNullable<
+export type PayloadOf<D extends AnyJobContract> = NonNullable<
   D["~types"]
 >["payload"];
 
 /** Distributes over a union of definitions: a `Job` discriminated by `kind`. */
-export type JobOf<D extends AnyJobDefinition> = D extends AnyJobDefinition
+export type JobOf<D extends AnyJobContract> = D extends AnyJobContract
   ? Job<PayloadOf<D>, D["name"]>
   : never;
 
 export type DefinitionByName<
-  D extends AnyJobDefinition,
+  D extends AnyJobContract,
   N extends string,
 > = Extract<D, { name: N }>;
+
+/** Names of the kinds in `D` that carry a handler. */
+export type HandledNameOf<D extends AnyJobContract> = D extends {
+  readonly handler: unknown;
+}
+  ? D["name"]
+  : never;
+
+const CONTRACT = Symbol.for("skiplane.jobContract");
+
+/** The contract a definition was made from with `.handle()`, else itself. */
+export function contractOf(definition: AnyJobContract): AnyJobContract {
+  return (
+    (definition as { [CONTRACT]?: AnyJobContract })[CONTRACT] ?? definition
+  );
+}
+
+export function hasHandler(
+  definition: AnyJobContract,
+): definition is AnyJobDefinition {
+  return typeof (definition as { handler?: unknown }).handler === "function";
+}
 
 /**
  * Declare a job kind. With a `schema`, the enqueue input and handler payload
@@ -62,6 +120,10 @@ export type DefinitionByName<
  *   handler: async (job, { signal }) => mailer.send(job.payload, { signal }),
  * });
  * ```
+ *
+ * Leave out `handler` to get a contract that producers can import without the
+ * handler's dependencies, and attach the handler with `.handle(fn)` where jobs
+ * run. Without a schema, pass the payload type: `defineJob<"x", Payload>("x")`.
  */
 export function defineJob<
   const TName extends string,
@@ -77,6 +139,17 @@ export function defineJob<
   StandardSchemaV1.InferInput<TSchema>,
   StandardSchemaV1.InferOutput<TSchema>
 >;
+export function defineJob<
+  const TName extends string,
+  TSchema extends StandardSchemaV1,
+>(
+  name: TName,
+  definition: JobOptions & { schema: TSchema; handler?: undefined },
+): UnhandledJob<
+  TName,
+  StandardSchemaV1.InferInput<TSchema>,
+  StandardSchemaV1.InferOutput<TSchema>
+>;
 export function defineJob<const TName extends string, TPayload = unknown>(
   name: TName,
   definition: JobOptions & {
@@ -84,17 +157,43 @@ export function defineJob<const TName extends string, TPayload = unknown>(
     handler: JobHandler<TPayload, TName>;
   },
 ): JobDefinition<TName, TPayload, TPayload>;
+export function defineJob<const TName extends string, TPayload = unknown>(
+  name: TName,
+  definition?: JobOptions & { schema?: undefined; handler?: undefined },
+): UnhandledJob<TName, TPayload, TPayload>;
 export function defineJob(
   name: string,
   definition: JobOptions & {
     schema?: StandardSchemaV1;
-    handler: JobHandler<unknown>;
-  },
-): AnyJobDefinition {
+    handler?: JobHandler<unknown>;
+  } = {},
+): AnyJobContract {
   if (!name) {
     throw new Error("Job name must be a non-empty string.");
   }
-  return Object.freeze({ ...definition, name });
+  if (definition.handler !== undefined) {
+    if (typeof definition.handler !== "function") {
+      throw new Error(`Job "${name}": handler must be a function.`);
+    }
+    return Object.freeze({ ...definition, name });
+  }
+  const { handler: _handler, ...options } = definition;
+  const contract: UnhandledJob<string> = Object.freeze({
+    ...options,
+    name,
+    handle(handler: JobHandler<unknown>): AnyJobDefinition {
+      if (typeof handler !== "function") {
+        throw new Error(`Job "${name}": handler must be a function.`);
+      }
+      return Object.freeze({
+        ...options,
+        name,
+        handler,
+        [CONTRACT]: contract,
+      }) as AnyJobDefinition;
+    },
+  });
+  return contract;
 }
 
 const RESULT = Symbol.for("skiplane.jobResult");
