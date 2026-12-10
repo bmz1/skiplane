@@ -111,7 +111,7 @@ export class Ops {
           ids(args),
           "retried",
           "not failed or cancelled",
-          (id) => this.skiplane.retry(id, { delayMs: this.delayMs() }),
+          (id) => this.skiplane.requeue(id, { delayMs: this.delayMs() }),
         );
       case "jobs cancel":
         return this.each(ids(args), "cancelled", "not queued", (id) =>

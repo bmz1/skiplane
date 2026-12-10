@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach } from "vitest";
 
 import {
-  type AnyJobDefinition,
+  type AnyJobContract,
   type AnyWorkflowDefinition,
   Skiplane,
   type SkiplaneOptions,
@@ -52,7 +52,7 @@ export function tableName(): string {
 }
 
 export function makeSkiplane<
-  const J extends readonly AnyJobDefinition[] = readonly [],
+  const J extends readonly AnyJobContract[] = readonly [],
   const W extends readonly AnyWorkflowDefinition[] = readonly [],
 >(
   options: Omit<SkiplaneOptions<J, W>, "pool"> & {

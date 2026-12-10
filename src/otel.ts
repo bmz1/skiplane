@@ -292,7 +292,9 @@ export function openTelemetry(
           return;
         }
         if (isJob) {
-          m.enqueued.add(info.count, { "skiplane.job.kind": info.name });
+          m.enqueued.add(result.count ?? info.count, {
+            "skiplane.job.kind": info.name,
+          });
         } else {
           m.workflowsStarted.add(info.count, {
             "skiplane.workflow.name": info.name,
