@@ -4,6 +4,12 @@ import type { Pool } from "pg";
 import { DuplicateJobError } from "../errors.js";
 import type { TraceCarrier } from "../telemetry.js";
 import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
+import {
+  type ChildJobTables,
+  childJobTables,
+  resolveParents,
+  wakeParent,
+} from "./child-jobs.js";
 import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 
 export interface JobRow {
@@ -25,6 +31,10 @@ export interface JobRow {
   locked_by: string | null;
   /** Present from schema version 6. */
   trace_context?: TraceCarrier | null;
+  /** Present from schema version 7. */
+  output?: unknown;
+  parent_workflow_id?: string | null;
+  parent_step_key?: string | null;
 }
 
 /**
@@ -49,12 +59,21 @@ export interface NewJob {
   traceContext?: TraceCarrier | null;
 }
 
+/** A job a workflow started with `ctx.invokeJob`. */
+export interface NewChildJob extends NewJob {
+  id: string;
+  parentWorkflowId: string;
+  parentStepKey: string;
+}
+
 interface Settle {
   lease: Lease;
   outcome: "completed" | "remove" | "failed" | "retry";
   delayMs: number;
   lastError: string | null;
   countAttempt: boolean;
+  /** JSON, for kinds with an `output` schema (schema version 7). */
+  output: string | null;
   resolve: (settled: boolean) => void;
   reject: (error: unknown) => void;
 }
@@ -70,6 +89,7 @@ export class PgQueueStore {
   private readonly settleQueue: Settle[] = [];
   private flushScheduled = false;
   private writeLock: Promise<void> = Promise.resolve();
+  private readonly children: ChildJobTables;
 
   public constructor(
     private readonly pool: Pool,
@@ -79,6 +99,7 @@ export class PgQueueStore {
   ) {
     this.table = quoteIdentifier(tableName);
     this.channel = derivedIdentifier(tableName, "skiplane");
+    this.children = childJobTables(tableName);
   }
 
   /**
@@ -136,6 +157,40 @@ export class PgQueueStore {
       params,
     );
     return { ids, inserted: new Set(result.rows.map((r) => r.id)) };
+  }
+
+  /**
+   * Inserts a workflow's child job (schema version 7) on the workflow's
+   * transaction. Off the enqueue hot path: one row, its own statement.
+   */
+  public async insertChild(client: Queryable, job: NewChildJob): Promise<void> {
+    const traced = this.traceContext;
+    await client.query(
+      `WITH ins AS (
+         INSERT INTO ${this.table}
+           (id, kind, payload, status, priority, attempts, max_attempts, dedupe_key,
+            available_at, parent_workflow_id, parent_step_key${traced ? ", trace_context" : ""})
+         VALUES ($1, $2, $3::jsonb, 'queued', $4, 0, $5, NULL,
+                 COALESCE($6::timestamptz, NOW() + $7 * INTERVAL '1 millisecond'), $8, $9${traced ? ", $11::jsonb" : ""})
+         RETURNING kind, available_at
+       )
+       SELECT pg_notify($10, kind) FROM ins WHERE available_at <= NOW()`,
+      [
+        job.id,
+        job.kind,
+        JSON.stringify(job.payload ?? null),
+        job.priority,
+        job.maxAttempts,
+        job.runAt,
+        job.delayMs,
+        job.parentWorkflowId,
+        job.parentStepKey,
+        this.channel,
+        ...(traced
+          ? [job.traceContext ? JSON.stringify(job.traceContext) : null]
+          : []),
+      ],
+    );
   }
 
   public async findActiveByDedupeKey(
@@ -281,13 +336,32 @@ export class PgQueueStore {
     });
   }
 
-  public complete(lease: Lease, remove: boolean): Promise<boolean> {
+  /**
+   * `output` (JSON) is stored for kinds with an `output` schema. A workflow's
+   * child (`child: true`) settles on its own transaction, which also resolves
+   * the parent's step and wakes the parent; every other job is batched.
+   */
+  public complete(
+    lease: Lease,
+    remove: boolean,
+    output: string | null = null,
+    child = false,
+  ): Promise<boolean> {
+    if (child) {
+      return this.settleChild(lease, {
+        status: "completed",
+        remove,
+        output,
+        lastError: null,
+      });
+    }
     return this.settle({
       lease,
       outcome: remove ? "remove" : "completed",
       delayMs: 0,
       lastError: null,
       countAttempt: true,
+      output,
     });
   }
 
@@ -305,17 +379,117 @@ export class PgQueueStore {
       delayMs: Math.max(0, Math.round(options.delayMs)),
       lastError: options.lastError,
       countAttempt: options.countAttempt,
+      output: null,
     });
   }
 
-  public fail(lease: Lease, lastError: string): Promise<boolean> {
+  public fail(
+    lease: Lease,
+    lastError: string,
+    child = false,
+  ): Promise<boolean> {
+    if (child) {
+      return this.settleChild(lease, {
+        status: "failed",
+        remove: false,
+        output: null,
+        lastError,
+      });
+    }
     return this.settle({
       lease,
       outcome: "failed",
       delayMs: 0,
       lastError,
       countAttempt: true,
+      output: null,
     });
+  }
+
+  /**
+   * Finishes a workflow's child job and, in the same transaction, resolves
+   * the parent's step and wakes the parent. Locks the job row, then the
+   * workflow row (the order every child/parent path uses).
+   */
+  private async settleChild(
+    lease: Lease,
+    result: {
+      status: "completed" | "failed";
+      remove: boolean;
+      output: string | null;
+      lastError: string | null;
+    },
+  ): Promise<boolean> {
+    const t = this.children;
+    const client = await this.pool.connect();
+    let broken: Error | undefined;
+    try {
+      await client.query("BEGIN");
+      const fence = "id = $1 AND locked_by = $2 AND status = 'processing'";
+      const settled = await client.query<{
+        parent_workflow_id: string | null;
+        parent_step_key: string | null;
+      }>(
+        result.remove
+          ? `DELETE FROM ${this.table} WHERE ${fence}
+             RETURNING parent_workflow_id, parent_step_key`
+          : `UPDATE ${this.table}
+             SET status = $3, output = $4::jsonb, last_error = $5, finished_at = NOW(),
+                 updated_at = NOW(), locked_by = NULL, locked_until = NULL
+             WHERE ${fence}
+             RETURNING parent_workflow_id, parent_step_key`,
+        result.remove
+          ? [lease.id, lease.token]
+          : [
+              lease.id,
+              lease.token,
+              result.status,
+              result.output,
+              result.lastError,
+            ],
+      );
+      const row = settled.rows[0];
+      if (row?.parent_workflow_id && row.parent_step_key) {
+        await client.query(
+          `SELECT 1 FROM ${t.workflows} WHERE id = $1 FOR UPDATE`,
+          [row.parent_workflow_id],
+        );
+        const resolved = await client.query(
+          `UPDATE ${t.steps}
+           SET status = $3, output = $4::jsonb, error = $5, completed_at = NOW(), updated_at = NOW()
+           WHERE workflow_id = $1 AND step_key = $2 AND status = 'waiting'`,
+          [
+            row.parent_workflow_id,
+            row.parent_step_key,
+            result.status,
+            result.status === "completed" ? result.output : null,
+            result.status === "completed"
+              ? null
+              : `Child job ${lease.id} failed: ${result.lastError ?? "unknown error"}`,
+          ],
+        );
+        if ((resolved.rowCount ?? 0) > 0) {
+          await wakeParent(client, t, row.parent_workflow_id);
+        }
+      }
+      await client.query("COMMIT");
+      return row !== undefined;
+    } catch (error) {
+      await client.query("ROLLBACK").catch((rollbackError: unknown) => {
+        broken =
+          rollbackError instanceof Error
+            ? rollbackError
+            : new Error(String(rollbackError));
+      });
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
+
+  /** Resolves and wakes the parents of children that finished outside `settleChild`. */
+  public resolveParents(parentIds: Iterable<string>): Promise<void> {
+    return resolveParents(this.pool, this.children, parentIds);
   }
 
   /**
@@ -354,11 +528,26 @@ export class PgQueueStore {
   }
 
   private async writeSettles(batch: readonly Settle[]): Promise<Set<string>> {
+    // Only kinds with an `output` schema (schema version 7) produce outputs;
+    // without any, the statement is exactly the pre-2.7 one.
+    const withOutput = batch.some((s) => s.output !== null);
+    const params: unknown[] = [
+      batch.map((s) => s.lease.id),
+      batch.map((s) => s.lease.token),
+      batch.map((s) => s.outcome),
+      batch.map((s) => s.delayMs),
+      batch.map((s) => s.lastError),
+      batch.map((s) => s.countAttempt),
+      this.channel,
+    ];
+    if (withOutput) {
+      params.push(batch.map((s) => s.output));
+    }
     const result = await this.pool.query<{ id: string }>(
       `WITH input AS (
          SELECT * FROM unnest(
-           $1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::text[], $6::boolean[]
-         ) AS i(id, token, outcome, delay_ms, last_error, count_attempt)
+           $1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::text[], $6::boolean[]${withOutput ? ", $8::text[]" : ""}
+         ) AS i(id, token, outcome, delay_ms, last_error, count_attempt${withOutput ? ", output" : ""})
        ), removed AS (
          DELETE FROM ${this.table} j
          USING input i
@@ -373,7 +562,7 @@ export class PgQueueStore {
                                  THEN NOW() + i.delay_ms * INTERVAL '1 millisecond'
                                  ELSE j.available_at END,
              finished_at = CASE WHEN i.outcome = 'retry' THEN j.finished_at ELSE NOW() END,
-             last_error = i.last_error,
+             last_error = i.last_error,${withOutput ? "\n             output = i.output::jsonb," : ""}
              updated_at = NOW(), locked_by = NULL, locked_until = NULL
          FROM input i
          WHERE i.outcome <> 'remove'
@@ -387,15 +576,7 @@ export class PgQueueStore {
        SELECT id FROM removed
        UNION ALL
        SELECT updated.id FROM updated CROSS JOIN notified`,
-      [
-        batch.map((s) => s.lease.id),
-        batch.map((s) => s.lease.token),
-        batch.map((s) => s.outcome),
-        batch.map((s) => s.delayMs),
-        batch.map((s) => s.lastError),
-        batch.map((s) => s.countAttempt),
-        this.channel,
-      ],
+      params,
     );
     return new Set(result.rows.map((r) => r.id));
   }
@@ -410,12 +591,18 @@ export class PgQueueStore {
   }
 
   public async cancel(id: string): Promise<boolean> {
-    const result = await this.pool.query(
-      `UPDATE ${this.table}
+    const result = await this.pool.query<{ parent: string | null }>(
+      // `to_jsonb`: the parent column exists from schema version 7 only.
+      `UPDATE ${this.table} j
        SET status = 'cancelled', finished_at = NOW(), updated_at = NOW()
-       WHERE id = $1 AND status = 'queued'`,
+       WHERE id = $1 AND status = 'queued'
+       RETURNING to_jsonb(j) ->> 'parent_workflow_id' AS parent`,
       [id],
     );
+    const parent = result.rows[0]?.parent;
+    if (parent) {
+      await this.resolveParents([parent]);
+    }
     return result.rowCount === 1;
   }
 
@@ -535,6 +722,10 @@ export class PgQueueStore {
       startedAt: row.started_at,
       finishedAt: row.finished_at,
       lastError: row.last_error,
+      ...(row.output != null ? { output: row.output } : {}),
+      ...(row.parent_workflow_id
+        ? { parentWorkflowId: row.parent_workflow_id }
+        : {}),
     };
   }
 }

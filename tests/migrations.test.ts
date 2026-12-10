@@ -77,7 +77,7 @@ describe("migrations", () => {
     const { rows } = await testPool.query(
       `SELECT id FROM "${table}_migrations" ORDER BY id`,
     );
-    expect(rows.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(rows.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7]);
   });
 
   it("rolls back a failed migration", async () => {
@@ -135,6 +135,7 @@ describe("migrations", () => {
         { version: 4, name: "add_schedules" },
         { version: 5, name: "add_workflows" },
         { version: 6, name: "add_trace_context" },
+        { version: 7, name: "add_job_output" },
       ],
       upToDate: false,
     });
@@ -157,7 +158,7 @@ describe("migrations", () => {
     await auto.runMigrations();
     await app.verifyMigrations();
     expect(await app.migrationStatus()).toMatchObject({
-      currentVersion: 6,
+      currentVersion: 7,
       pending: [],
       upToDate: true,
     });
@@ -172,12 +173,13 @@ describe("migrations", () => {
       autoMigrate: false,
     });
     const scripts = migrationScripts({ tableName: table });
-    expect(scripts.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(scripts.map((m) => m.version)).toEqual([1, 2, 3, 4, 5, 6, 7]);
     expect(migrationScripts({ tableName: table, after: 2 })).toEqual([
       scripts[2],
       scripts[3],
       scripts[4],
       scripts[5],
+      scripts[6],
     ]);
 
     // Like Flyway: each script in its own transaction, as one multi-statement string.
@@ -239,7 +241,7 @@ describe("migrations", () => {
     const migrate = io();
     expect(await cli(["migrate", "--table", table], migrate.io)).toBe(0);
     expect(migrate.out.stdout).toBe(
-      "applied 2 add_job_lease\napplied 3 v2_kinds_priority_dedupe\napplied 4 add_schedules\napplied 5 add_workflows\napplied 6 add_trace_context\nNow at version 6.\n",
+      "applied 2 add_job_lease\napplied 3 v2_kinds_priority_dedupe\napplied 4 add_schedules\napplied 5 add_workflows\napplied 6 add_trace_context\napplied 7 add_job_output\nNow at version 7.\n",
     );
     expect(await cli(["check", "--table", table], io().io)).toBe(0);
 

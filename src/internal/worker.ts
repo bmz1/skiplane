@@ -21,7 +21,11 @@ import type { ScheduledRun, Scheduler } from "./scheduler.js";
 import { clampInt, MAX_TIMER_MS, serializeError } from "./sql.js";
 import { validatePayload } from "./standard-schema.js";
 import { Wakeup } from "./wakeup.js";
-import type { WorkflowEvents, WorkflowRunner } from "./workflow-runner.js";
+import {
+  encodeStepOutput,
+  type WorkflowEvents,
+  type WorkflowRunner,
+} from "./workflow-runner.js";
 
 export interface WorkerEvents extends WorkflowEvents {
   jobStarted: { job: Job };
@@ -61,6 +65,11 @@ export interface WorkerConfig {
     store: PgWorkflowStore;
     runner: WorkflowRunner;
     names: readonly string[];
+    /**
+     * Resolves parents whose child jobs finished without waking them
+     * (reaped, cancelled, or settled by an older worker). Schema 7+ only.
+     */
+    sweepChildJobs?: () => Promise<void>;
   };
 }
 
@@ -307,6 +316,12 @@ export class Worker implements AsyncDisposable {
         this.config.kinds,
         REAP_BATCH_SIZE,
       );
+      const parents = rows
+        .filter((row) => row.status === "failed" && row.parent_workflow_id)
+        .map((row) => row.parent_workflow_id as string);
+      if (parents.length > 0) {
+        await this.config.store.resolveParents(parents);
+      }
       for (const row of rows) {
         const willRetry = row.status === "queued";
         const raw = PgQueueStore.toJob(row);
@@ -345,6 +360,7 @@ export class Worker implements AsyncDisposable {
     if (!workflows || workflows.names.length === 0) {
       return;
     }
+    await workflows.sweepChildJobs?.();
     while (!this.signal.aborted) {
       const rows = await workflows.store.reapStalled(
         workflows.names,
@@ -517,6 +533,8 @@ export class Worker implements AsyncDisposable {
     const definition = this.config.definitions.get(row.kind);
     const raw = PgQueueStore.toJob(row);
     const { lease, abort } = entry;
+    // Started by a workflow's `ctx.invokeJob`: its outcome wakes the parent.
+    const child = Boolean(row.parent_workflow_id);
 
     if (!definition) {
       // Unreachable: claims are filtered by registered kinds.
@@ -538,7 +556,7 @@ export class Worker implements AsyncDisposable {
         : raw;
     } catch (error) {
       // A payload that does not match the schema will never succeed.
-      return this.persistFailure(lease, raw, error, false);
+      return this.persistFailure(lease, raw, error, false, child);
     }
 
     events.emit("jobStarted", { job });
@@ -577,9 +595,32 @@ export class Worker implements AsyncDisposable {
       ? abort.signal.reason
       : undefined;
 
+    // Only kinds with an `output` schema and workflow children keep what the
+    // handler returns; for everything else the return value is ignored, as before.
+    let output: string | null = null;
+    if (
+      outcome.type === "returned" &&
+      !isJobResult(outcome.value) &&
+      (definition.output || child)
+    ) {
+      try {
+        if (definition.output) {
+          await validatePayload(definition.output, outcome.value);
+        }
+        output = encodeStepOutput(outcome.value);
+      } catch (error) {
+        outcome = { type: "threw", error };
+      }
+    }
+
     if (outcome.type === "returned" && !isJobResult(outcome.value)) {
       if (
-        !(await store.complete(lease, definition.removeOnComplete ?? false))
+        !(await store.complete(
+          lease,
+          definition.removeOnComplete ?? false,
+          output,
+          child,
+        ))
       ) {
         return this.leaseLost(lease);
       }
@@ -589,6 +630,7 @@ export class Worker implements AsyncDisposable {
           status: "completed",
           finishedAt: new Date(),
           lastError: null,
+          ...(output !== null ? { output: JSON.parse(output) } : {}),
         },
         durationMs,
       });
@@ -602,6 +644,8 @@ export class Worker implements AsyncDisposable {
           lease,
           job,
           new JobFailedError(result.reason),
+          true,
+          child,
         );
       }
       if (result.countAttempt && row.attempts >= row.max_attempts) {
@@ -609,6 +653,8 @@ export class Worker implements AsyncDisposable {
           lease,
           job,
           new JobFailedError(result.reason ?? "Retried after the last attempt"),
+          true,
+          child,
         );
       }
       return this.persistRetry(lease, job, {
@@ -643,7 +689,7 @@ export class Worker implements AsyncDisposable {
         : thrown;
     const willRetry = row.attempts < row.max_attempts;
     if (!willRetry) {
-      return this.persistFailure(lease, job, error);
+      return this.persistFailure(lease, job, error, true, child);
     }
     const backoff = definition.backoff ?? this.config.defaultBackoff;
     const lastError = serializeError(error);
@@ -708,9 +754,10 @@ export class Worker implements AsyncDisposable {
     job: Job,
     error: unknown,
     payloadDecoded = true,
+    child = false,
   ): Promise<TelemetryResult> {
     const lastError = serializeError(error);
-    if (!(await this.config.store.fail(lease, lastError))) {
+    if (!(await this.config.store.fail(lease, lastError, child))) {
       return this.leaseLost(lease);
     }
     this.config.events.emit("jobFailed", {

@@ -25,6 +25,11 @@ export const SCHEDULES_SCHEMA_VERSION = 4;
 export const WORKFLOWS_SCHEMA_VERSION = 5;
 /** Schema version `telemetry` needs (the `trace_context` columns). */
 export const TELEMETRY_SCHEMA_VERSION = 6;
+/**
+ * Schema version job `output`, `ctx.invokeJob` and schedules that start
+ * workflows need (output and parent columns on jobs, schedule targets).
+ */
+export const JOB_OUTPUT_SCHEMA_VERSION = 7;
 
 export function resolveTableNames(options: {
   tableName?: string;
@@ -43,7 +48,8 @@ export interface MigrationStatus {
   currentVersion: number;
   /**
    * Version this instance needs: the job queue needs 3, `schedules` need 4,
-   * `workflows` need 5, `telemetry` needs 6.
+   * `workflows` need 5, `telemetry` needs 6, job `output` and schedules that
+   * start workflows need 7.
    * The CLI requires every migration this build ships.
    */
   requiredVersion: number;
@@ -117,6 +123,8 @@ export class MigrationController {
   public readonly requiredVersion: number;
   private pending?: Promise<void>;
   private complete = false;
+  /** Schema version seen by the last successful `ensure`, if any. */
+  public observedVersion: number | undefined;
 
   public constructor(
     private readonly pool: Pool,
@@ -193,6 +201,7 @@ export class MigrationController {
 
   private async verify(): Promise<void> {
     const currentVersion = await this.currentVersion();
+    this.observedVersion = currentVersion;
     if (currentVersion < this.requiredVersion) {
       throw new SchemaNotMigratedError({
         currentVersion,
@@ -249,6 +258,7 @@ export class MigrationController {
           throw error;
         }
       }
+      this.observedVersion = this.latestId;
     } catch (error) {
       if (!locked) {
         releaseError =
@@ -454,6 +464,26 @@ function buildMigrations(tableName: string): Migration[] {
       statements: [
         `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
         `ALTER TABLE ${w} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
+      ],
+    },
+    // Required by instances with job `output` or workflow schedules
+    // (JOB_OUTPUT_SCHEMA_VERSION), and by `ctx.invokeJob` when first used.
+    // Nullable columns without defaults: catalog-only, no table rewrite. The
+    // job claim, lease and settle SQL never reads them.
+    {
+      id: 7,
+      name: "add_job_output",
+      statements: [
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS output JSONB`,
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS parent_workflow_id UUID`,
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS parent_step_key TEXT`,
+        `CREATE INDEX ${idx("parent_wf_idx")}
+          ON ${t} (parent_workflow_id) WHERE parent_workflow_id IS NOT NULL`,
+        // Waiting `ctx.invokeJob` steps, for the sweep that resolves children
+        // finished by a worker that could not wake the parent itself.
+        `CREATE INDEX ${idx("wf_steps_job_idx")}
+          ON ${ws} (child_id) WHERE kind = 'job' AND status = 'waiting'`,
+        `ALTER TABLE ${s} ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT 'job'`,
       ],
     },
   ];

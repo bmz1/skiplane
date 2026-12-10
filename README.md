@@ -98,31 +98,15 @@ journal table. Because they are all rows in your database:
 Most work should be jobs. Reach for a workflow when you would otherwise
 hand-roll a state machine out of several jobs and a status column.
 
-**Cron and workflows.** A schedule enqueues jobs; schedules can't start
-workflows directly yet. Until they can, schedule a small job that starts the
-workflow. Passing the job's id as the workflow id makes the start
-idempotent: if the job is retried, the workflow is still started only once.
+**Cron and workflows.** A schedule can start a workflow as well as enqueue a
+job: give it `workflow` and `input` instead of `job` and `payload`. See
+[Cron schedules](#cron-schedules).
 
-```ts
-const startMonthlyBilling = defineJob("billing.monthly.start", {
-  handler: async (job) => {
-    await skiplane.workflows.start(monthlyBilling, { month: job.availableAt.toISOString().slice(0, 7) }, {
-      id: job.id, // started at most once, however many times this job runs
-    });
-  },
-});
-
-const skiplane = new Skiplane({
-  pool,
-  jobs: [startMonthlyBilling],
-  workflows: [monthlyBilling],
-  schedules: [{ name: "monthly-billing", job: startMonthlyBilling, cron: "0 6 1 * *" }],
-});
-```
-
-A `dedupeKey` would not be enough here: it only blocks a second start while
-the first run is still active, so a retry after the workflow finished would
-start it again.
+**Jobs inside workflows.** A workflow can run a job as one of its steps with
+`ctx.invokeJob`: the job runs on whichever worker pool handles its kind, with
+its own retries and timeout, and its typed `output` comes back to the
+workflow. That keeps fast, single-purpose work in jobs and the orchestration
+in the workflow.
 
 ### When Skiplane is the wrong choice
 
@@ -374,8 +358,8 @@ await skiplane.enqueue(remind, { at: "2026-12-24T18:00:00Z" }); // string
 
 ## Cron schedules
 
-A schedule enqueues a job on a cron pattern. Declare schedules next to your
-jobs. Any running worker, in any process,
+A schedule enqueues a job, or starts a workflow, on a cron pattern. Declare
+schedules next to your jobs. Any running worker, in any process,
 enqueues each tick exactly once: no leader, no extra process, and it works
 behind PgBouncer.
 
@@ -423,9 +407,21 @@ skiplane.work({ concurrency: 4 }); // also ticks the schedules
   runs now without moving the schedule). These apply to every process, and
   a pause survives redeploys.
 
+**Starting workflows.** Give a schedule `workflow` (and `input`) instead of
+`job` (and `payload`) to start a [durable workflow](#durable-workflows) on each
+tick. `overlap: "skip"` then skips a tick while the previous run is still
+queued, running or waiting.
+
+```ts
+schedules: [{ name: "nightly-report", workflow: nightlyReport, cron: "0 3 * * *", overlap: "skip" }],
+```
+
+`scheduleTicked` and `listSchedules()` report the schedule's `target` as
+`"job"` or `"workflow"`.
+
 Schedules live in `<table>_schedules` (migration 4). Only instances that
 declare `schedules` require it, so `autoMigrate: false` apps that don't use
-them keep working on version 3.
+them keep working on version 3. Workflow schedules need schema version 7.
 
 ## Durable workflows
 
@@ -480,8 +476,10 @@ so a `Date` is a string every time unless you pass a step `schema` to decode it.
 | `transaction(key, fn, options?)` | Like `step`, but `fn(client)` runs in a transaction that also writes the checkpoint: writes to this database happen exactly once. |
 | `sleep(key, { delayMs } \| { until })` | Durable timer. The workflow is parked and its worker slot freed. |
 | `waitForSignal(key, name, { schema?, timeoutMs? }?)` | Waits for `workflows.signal(id, name, payload)`. Signals sent earlier are buffered and consumed in order. With `timeoutMs` it resolves `{ received: false, timedOut: true }` when time runs out. |
+| `invokeJob(key, job, payload, { priority?, maxAttempts?, delayMs? }?)` | Enqueues a registered job kind once and waits for it without holding a slot. The job runs on whichever worker runs its kind, with its own retries and timeout, and resolves with what its handler returned (decoded by the kind's `output` schema, else as JSON). A job that fails for good or is cancelled throws `WorkflowStepError`. Needs schema version 7. |
 | `invokeWorkflow(key, workflow, input, options?)` | Starts a child workflow once and waits for its output. A failed or cancelled child throws `WorkflowStepError`. |
-| `all([...])` | Runs branches concurrently in one turn, e.g. a fan-out of `invokeWorkflow` calls. |
+| `all([...])` | Runs branches concurrently in one turn, e.g. a fan-out of `invokeJob` / `invokeWorkflow` calls. |
+| `race(key, { name: (ctx) => … })` | Runs named branches concurrently and resolves `{ winner, value }` with the first to finish. The winner is checkpointed under `key`, so replays return the same branch; waits left in losing branches (sleeps, signal waits, child jobs and workflows) are cancelled. Use each branch's own `ctx`. |
 
 `skiplane.workflows`:
 
@@ -493,6 +491,42 @@ so a `Date` is a string every time unless you pass a step `schema` to decode it.
 | `waitForResult(id, { timeoutMs?, pollIntervalMs?, signal? }?)` | `WorkflowRun` | Resolves once it is completed, failed or cancelled. |
 | `cancel(id)` | `boolean` | Queued and waiting runs are cancelled at once; a running one at its next heartbeat (`ctx.signal` aborts with `WorkflowCancelledError`). Child workflows are cancelled too. |
 | `prune({ olderThanMs, statuses?, name?, batchSize? })` / `metrics(name?)` | | As for jobs. |
+
+Jobs as workflow steps, and timeouts with `race`:
+
+```ts
+const chargeCard = defineJob("payments.charge", {
+  schema: z.object({ orderId: z.string(), cents: z.number() }),
+  output: z.object({ chargeId: z.string() }), // stored, and handed to the workflow
+  handler: async (job) => ({ chargeId: await stripe.charge(job.payload) }),
+});
+
+const checkout = defineWorkflow("order.checkout", {
+  schema: z.object({ orderId: z.string(), cents: z.number() }),
+  handler: async ({ input }, ctx) => {
+    const { chargeId } = await ctx.invokeJob("charge", chargeCard, input);
+    const shipped = await ctx.race("ship-or-refund", {
+      shipped: (c) => c.waitForSignal<{ tracking: string }>("shipped", "order.shipped"),
+      timeout: (c) => c.sleep("ship-deadline", { delayMs: 2 * 24 * 60 * 60 * 1000 }),
+    });
+    if (shipped.winner === "timeout") {
+      await ctx.step("refund", ({ idempotencyKey }) => stripe.refund(chargeId, { idempotencyKey }));
+      return { status: "refunded" };
+    }
+    return { status: "shipped", tracking: shipped.value.tracking };
+  },
+});
+```
+
+A job's `output` schema validates what its handler returns; the value is
+stored on the job (`getJob(id).output`, `jobCompleted`) and needs schema
+version 7. Kinds without `output` ignore the return value as before, except
+when a workflow invokes them: the parent gets it as JSON. `invokeJob` doesn't
+care which process runs the job: a worker pool that runs only that kind (and
+declares no workflows) wakes the parent when the job finishes. A job contract
+(`defineJob` without a handler) can carry the `output` schema too, so the
+orchestrating process can `invokeJob(key, contract, payload)` without
+importing the handler; register `contract.handle(fn)` where the job runs.
 
 Workflow options (`defineWorkflow(name, { … })`): `schema`, `output`,
 `maxAttempts` (consecutive failed turns before the run fails; progress resets
@@ -511,6 +545,12 @@ whose checkpoint didn't commit (a crash in between) runs again: use
 `idempotencyKey` with external APIs, or `ctx.transaction` for writes to this
 database. Workflows need schema version 5 (`autoMigrate` applies it, or
 `npx skiplane migrate`); instances without workflows keep requiring version 3.
+Job `output`, `ctx.invokeJob` and schedules that start workflows need version
+7: instances that declare a kind with `output` or a workflow schedule require
+it at startup, and `ctx.invokeJob` checks it on first use.
+
+**`Promise.race` is not replay-safe**: which promise wins can change between
+turns. Use `ctx.race(key, …)`, which records the winner.
 
 ## Recipes
 
@@ -692,7 +732,7 @@ existing ones never change.
 
 `skiplane/effect` is a first-class integration for **Effect v4**. `effect` is
 an optional peer dependency, and only this subpath imports it. It covers jobs
-today; schedules and workflows are available from the Promise API only.
+and workflows; schedules are declared through the Promise API for now.
 
 ```ts
 import { Context, Effect, Layer, Schema } from "effect";
@@ -728,6 +768,52 @@ const signup = Effect.gen(function* () {
 | Tracing | events, or [`skiplane/otel`](#opentelemetry) | each run is wrapped in a `skiplane.job <name>` span with id, kind and attempt |
 | Lifecycle | `close()`, `stop()` | scoped: the layer owns the client, and `work()` is scoped |
 | `getJob` | `Job \| null` | `Option<Job>` |
+
+**Effect workflows.** `SkiplaneEffect.defineWorkflow` takes an Effect handler
+and gives it an Effect `ctx`. Input, `output`, step values given a `schema`,
+and signals given a `schema` go through `Schema.toCodecJson`, so a `Date`
+stays a `Date` across replays. When a turn parks on a wait, its fiber is
+interrupted: the turn's finalizers run, and `catch*` never sees the
+suspension. A step whose attempts run out fails with the tagged
+`WorkflowStepFailed`. Run several operations at once with
+`Effect.all([...], { concurrency: "unbounded" })`.
+
+```ts
+const charge = SkiplaneEffect.defineJob("charge", {
+  schema: Schema.Struct({ cents: Schema.Number }),
+  output: Schema.Struct({ chargeId: Schema.String, at: Schema.Date }),
+  handler: (job) => Payments.use((p) => p.charge(job.payload.cents)),
+});
+
+const checkout = SkiplaneEffect.defineWorkflow("checkout", {
+  schema: Schema.Struct({ orderId: Schema.String, cents: Schema.Number }),
+  handler: ({ input }, ctx) =>
+    Effect.gen(function* () {
+      const receipt = yield* ctx.invokeJob("charge", charge, { cents: input.cents });
+      const decision = yield* ctx.race("ship", {
+        shipped: (c) => c.waitForSignal("shipped", "order.shipped"),
+        timeout: (c) => c.sleep("deadline", { delayMs: 2 * DAY }),
+      });
+      if (decision.winner === "timeout") {
+        yield* ctx.step("refund", Payments.use((p) => p.refund(receipt.chargeId))).pipe(
+          Effect.catchTag("WorkflowStepFailed", () => Alerts.use((a) => a.page("refund failed"))),
+        );
+      }
+      return decision.winner;
+    }),
+});
+
+const jobs = [charge] as const;
+const workflows = [checkout] as const;
+class App extends Context.Service<App, SkiplaneEffect.SkiplaneService<typeof jobs, typeof workflows>>()("app/App") {}
+const AppLive = SkiplaneEffect.layer(App, { jobs, workflows, pool }); // requires Payments | Alerts
+
+const program = Effect.gen(function* () {
+  const app = yield* App;
+  const { id } = yield* app.workflows.start(checkout, { orderId: "o_1", cents: 1999 });
+  yield* app.workflows.signal(id, "order.shipped", { tracking: "1Z…" });
+});
+```
 
 ## OpenTelemetry
 
@@ -888,8 +974,13 @@ the top with the step journal loaded in one query: finished steps return their
 stored result, and the first unfinished one runs and commits its checkpoint
 under the turn's lease. When the handler reaches a sleep, a signal it hasn't
 received yet or an unfinished child, the run is parked as `waiting` with a
-wake-up time and the worker slot is freed. Signals and finishing children wake
-their parent through the same `NOTIFY` connection.
+wake-up time and the worker slot is freed. A sleep deadline, a signal, or a
+child finishing re-queues it, through the same `NOTIFY` connection. A child job started by `ctx.invokeJob` carries its parent's id;
+the worker that finishes it resolves the parent's step and wakes the parent in
+the same transaction (job row lock first, then the workflow's). Children
+finished any other way (reaped after a crash, cancelled, or settled by a
+pre-2.7 worker) are picked up by a periodic sweep of waiting job steps. Jobs
+without a parent keep the batched settle path, unchanged.
 
 **Migrations** are versioned in `<table>_migrations` and serialized across
 processes with an advisory lock. Several replicas can boot at the same time.
@@ -904,7 +995,7 @@ With `autoMigrate: false` the schema is only read; see
 | --- | --- | --- |
 | `jobs` | `[]` | Job definitions or contracts (`defineJob` without `handler`); names must be unique. |
 | `workflows` | `[]` | Workflow definitions; see [Durable workflows](#durable-workflows). |
-| `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`. See [Cron schedules](#cron-schedules). |
+| `schedules` | `[]` | Cron schedules: `{ name, job, cron, payload?, timezone?, catchUp?, overlap?, priority?, maxAttempts? }`, or `{ name, workflow, input?, cron, … }` to start a workflow. See [Cron schedules](#cron-schedules). |
 | `pool` | – | Your `pg.Pool`. Skiplane never ends a pool you pass in. |
 | `connectionString` | `$POSTGRES_URL` ?? `$DATABASE_URL` | Used when `pool` is omitted. `close()` ends that pool. |
 | `tableName` | `"skiplane_jobs"` | A valid SQL identifier of at most 63 characters. |
@@ -927,14 +1018,14 @@ With `autoMigrate: false` the schema is only read; see
 | `enqueueBatch(items, { client? }?)` | `{ id, deduplicated }[]` | One `INSERT` across kinds. Each item is `{ job, payload, ...options }` with every `enqueue` option but `client`. |
 | `work(options?)` | `Worker` | Runs the registered kinds that have a handler. Options: `kinds`, `workflows`, `concurrency` (default 1, shared by jobs and workflows), `pollIntervalMs`, `signal`. |
 | `workflows` | `WorkflowClient` | `start`, `signal`, `get`, `waitForResult`, `cancel`, `prune`, `metrics`. See [Durable workflows](#durable-workflows). |
-| `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema. |
-| `cancel(id)` | `boolean` | `queued` becomes `cancelled`. |
+| `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema; `output` for kinds with an `output` schema and for workflow children. |
+| `cancel(id)` | `boolean` | `queued` becomes `cancelled`. A workflow waiting on it with `ctx.invokeJob` gets a `WorkflowStepError`. |
 | `requeue(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. `retry(id)` is a deprecated alias, removed in 3.0. |
 | `prune({ olderThanMs, statuses?, kind?, batchSize? })` | `number` | Statuses default to `completed` and `cancelled`. |
 | `metrics(kind?)` | `QueueMetrics` | Counts by status, `stalled`, `oldestQueuedAt`. One query. |
 | `listSchedules()` | `ScheduleInfo[]` | Every row in the schedules table, with `nextRunAt`, `lastRunAt`, `paused` and `declared`. |
 | `pauseSchedule(name)` / `resumeSchedule(name)` | `boolean` | Applies to all processes. Resuming continues from the next tick after now. |
-| `triggerSchedule(name, { client? }?)` | `{ id, deduplicated } \| null` | Enqueues a run now. It respects `overlap` and doesn't move the schedule. |
+| `triggerSchedule(name, { client? }?)` | `{ id, deduplicated } \| null` | Enqueues a run (or starts the workflow) now. It respects `overlap` and doesn't move the schedule. |
 | `removeSchedule(name)` | `boolean` | Deletes the row. A schedule that is still declared comes back when its instance next starts. |
 | `on / once / off(event, listener)` | `this` | See events below. |
 | `runMigrations()` | `void` | Idempotent. |
@@ -950,10 +1041,10 @@ Helpers: `retry()`, `fail()`, `exponentialBackoff({ baseMs, maxMs, jitter })`.
 | Event | Payload | When |
 | --- | --- | --- |
 | `jobStarted` | `{ job }` | The handler is about to run. |
-| `jobCompleted` | `{ job, durationMs }` | The handler resolved and the result was stored. |
+| `jobCompleted` | `{ job, durationMs }` | The handler resolved and the result was stored (`job.output` for kinds with an `output` schema). |
 | `jobFailed` | `{ job, error, willRetry, payloadDecoded }` | A throw, a timeout, `fail()`, an invalid payload or a stall with no attempts left. When `payloadDecoded` is `false` (the stored payload failed the schema), `job.payload` is the raw JSON and typed `unknown`. |
 | `jobRetried` | `{ job, delayMs, reason }` | A `retry()` result, or a job handed back on shutdown. |
-| `scheduleTicked` | `{ schedule, kind, scheduledFor, jobId }` | A schedule's tick was enqueued; `jobId` is `null` when `overlap: "skip"` skipped it. |
+| `scheduleTicked` | `{ schedule, target, kind, scheduledFor, jobId }` | A schedule's tick was enqueued (`target: "job"`) or started a workflow (`target: "workflow"`, `jobId` is the workflow id); `jobId` is `null` when `overlap: "skip"` skipped it. |
 | `jobStalled` | `{ job, willRetry }` | The reaper recovered a job whose lease expired. `job` is the stored row, so `job.payload` is undecoded (`unknown`). |
 | `error` | `{ error }` | A database error, a lost lease, or a listener that threw. |
 

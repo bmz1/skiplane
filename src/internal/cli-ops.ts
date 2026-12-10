@@ -218,6 +218,12 @@ export class Ops {
             ] as [string, string][])
           : []),
         ["payload", json(job.payload)],
+        ...(job.parentWorkflowId
+          ? ([["parent workflow", job.parentWorkflowId]] as [string, string][])
+          : []),
+        ...(job.output !== null
+          ? ([["output", json(job.output)]] as [string, string][])
+          : []),
         ["last error", job.lastError ?? "-"],
       ]),
     );

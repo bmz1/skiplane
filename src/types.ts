@@ -7,7 +7,11 @@ export type JobStatus =
   | "failed"
   | "cancelled";
 
-export interface Job<TPayload = unknown, TKind extends string = string> {
+export interface Job<
+  TPayload = unknown,
+  TKind extends string = string,
+  TOutput = unknown,
+> {
   id: string;
   kind: TKind;
   payload: TPayload;
@@ -22,6 +26,13 @@ export interface Job<TPayload = unknown, TKind extends string = string> {
   startedAt: Date | null;
   finishedAt: Date | null;
   lastError: string | null;
+  /**
+   * What the handler returned, stored for kinds that declare an `output`
+   * schema and for `ctx.invokeJob` children. Absent otherwise.
+   */
+  output?: TOutput;
+  /** The workflow that started this job with `ctx.invokeJob`, if any. */
+  parentWorkflowId?: string;
 }
 
 export interface JobContext {
@@ -53,10 +64,18 @@ export interface FailResult {
 
 export type JobResult = RetryResult | FailResult;
 
-export type JobHandler<TPayload, TKind extends string = string> = (
+/**
+ * `TOutput` is what a kind with an `output` schema (or one a workflow runs
+ * with `ctx.invokeJob`) returns; `void` for plain jobs.
+ */
+export type JobHandler<
+  TPayload,
+  TKind extends string = string,
+  TOutput = void,
+> = (
   job: Job<TPayload, TKind>,
   context: JobContext,
-) => MaybePromise<JobResult | Completed>;
+) => MaybePromise<JobResult | Completed | TOutput>;
 
 // `void` (not `undefined`) so that `async () => {}` is a valid handler.
 // biome-ignore lint/suspicious/noConfusingVoidType: see above
