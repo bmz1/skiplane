@@ -385,7 +385,10 @@ describe("schedules", () => {
     await testPool.query(
       `DROP TABLE "${table}_wf_signals", "${table}_wf_steps", "${table}_workflows"`,
     );
-    await testPool.query(`ALTER TABLE "${table}" DROP COLUMN trace_context`);
+    await testPool.query(
+      `ALTER TABLE "${table}" DROP COLUMN trace_context, DROP COLUMN output,
+         DROP COLUMN parent_workflow_id, DROP COLUMN parent_step_key`,
+    );
     await testPool.query(`DELETE FROM "${table}_migrations" WHERE id >= 4`);
 
     const plain = makeSkiplane({
@@ -401,6 +404,7 @@ describe("schedules", () => {
         { version: 4, name: "add_schedules" },
         { version: 5, name: "add_workflows" },
         { version: 6, name: "add_trace_context" },
+        { version: 7, name: "add_job_output" },
       ],
       upToDate: true,
     });

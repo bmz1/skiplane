@@ -16,6 +16,7 @@ import { DuplicateJobError } from "./errors.js";
 import { SafeEmitter } from "./internal/emitter.js";
 import {
   CORE_SCHEMA_VERSION,
+  JOB_OUTPUT_SCHEMA_VERSION,
   MigrationController,
   type MigrationStatus,
   resolveTableNames,
@@ -47,10 +48,10 @@ import {
   quoteIdentifier,
 } from "./internal/sql.js";
 import { validatePayload } from "./internal/standard-schema.js";
+import { traced } from "./internal/traced.js";
 import { Worker, type WorkerEvents } from "./internal/worker.js";
 import { WorkflowRunner } from "./internal/workflow-runner.js";
-import { traced } from "./internal/traced.js";
-import type { SkiplaneTelemetry } from "./telemetry.js";
+import type { SkiplaneTelemetry, TraceCarrier } from "./telemetry.js";
 import type {
   Backoff,
   Job,
@@ -59,7 +60,10 @@ import type {
   QueueMetrics,
 } from "./types.js";
 import { WorkflowClient } from "./workflow-client.js";
-import type { AnyWorkflowDefinition } from "./workflow-types.js";
+import type {
+  AnyWorkflowDefinition,
+  WorkflowInputOf,
+} from "./workflow-types.js";
 
 /**
  * Enqueue `job` on a cron schedule. Declared in code and upserted (by `name`)
@@ -102,8 +106,33 @@ export type ScheduleOf<D extends AnyJobContract> = D extends AnyJobContract
   ? Schedule<D>
   : never;
 
+/**
+ * Start `workflow` on a cron schedule. Same options as a job `Schedule`;
+ * `overlap: "skip"` skips a tick while the previous run is queued, running
+ * or waiting. Requires schema version 7.
+ */
+export type WorkflowSchedule<D extends AnyWorkflowDefinition> = Omit<
+  Schedule<AnyJobDefinition>,
+  "job" | "payload" | "priority" | "maxAttempts"
+> & {
+  workflow: D;
+  /** Default: the workflow's `priority`, else 0. */
+  priority?: number;
+  /** Default: the workflow's `maxAttempts`, else `defaultMaxAttempts`. */
+  maxAttempts?: number;
+} & (undefined extends WorkflowInputOf<D>
+    ? { input?: WorkflowInputOf<D> }
+    : { input: WorkflowInputOf<D> });
+
+/** A `WorkflowSchedule` for any of `D`'s workflows. */
+export type WorkflowScheduleOf<D extends AnyWorkflowDefinition> =
+  D extends AnyWorkflowDefinition ? WorkflowSchedule<D> : never;
+
 export interface ScheduleInfo {
   name: string;
+  /** What each tick starts. */
+  target: "job" | "workflow";
+  /** Job kind, or workflow name when `target` is `"workflow"`. */
   kind: string;
   cron: string;
   timezone: string;
@@ -135,10 +164,15 @@ export interface SkiplaneOptions<
    */
   workflows?: W;
   /**
-   * Cron schedules, ticked by this instance's workers. Requires schema
-   * version 4 (applied by `autoMigrate`, or `npx skiplane migrate`).
+   * Cron schedules, ticked by this instance's workers. Each enqueues a job
+   * (`job`) or starts a workflow (`workflow`). Requires schema version 4,
+   * or 7 if any starts a workflow (applied by `autoMigrate`, or
+   * `npx skiplane migrate`).
    */
-  schedules?: readonly ScheduleOf<J[number]>[];
+  schedules?: readonly (
+    | ScheduleOf<J[number]>
+    | WorkflowScheduleOf<W[number]>
+  )[];
   connectionString?: string;
   pool?: Pool;
   tableName?: string;
@@ -252,6 +286,10 @@ export interface WorkOptions<
   signal?: AbortSignal;
 }
 
+type AnySchedule =
+  | ScheduleOf<AnyJobContract>
+  | WorkflowScheduleOf<AnyWorkflowDefinition>;
+
 /** @internal Used by `skiplane/effect` after `Schema.encodeEffect` already validated. */
 export const SKIP_ENQUEUE_VALIDATION = Symbol("skiplane.skipEnqueueValidation");
 
@@ -307,6 +345,7 @@ export class Skiplane<
     AnyWorkflowDefinition
   >();
   private readonly workflowsMigrations: MigrationController;
+  private readonly childJobsMigrations: MigrationController;
   private readonly pool: Pool;
   private readonly ownsPool: boolean;
   private readonly store: PgQueueStore;
@@ -399,30 +438,47 @@ export class Skiplane<
     this.schedulesTable = quoteIdentifier(schedulesTableName(tableName));
     const schedules = this.resolveSchedules(options.schedules ?? []);
     const hasWorkflows = this.workflowDefinitions.size > 0;
+    // Each feature needs its own schema version; nothing more is required.
+    const requiredVersion = Math.max(
+      CORE_SCHEMA_VERSION,
+      schedules.length > 0 ? SCHEDULES_SCHEMA_VERSION : 0,
+      hasWorkflows ? WORKFLOWS_SCHEMA_VERSION : 0,
+      traced ? TELEMETRY_SCHEMA_VERSION : 0,
+      [...this.definitions.values()].some((d) => d.output) ||
+        schedules.some((d) => d.target === "workflow")
+        ? JOB_OUTPUT_SCHEMA_VERSION
+        : 0,
+    );
     this.migrations = new MigrationController(
       this.pool,
       tableName,
       migrationsTableName,
-      traced
-        ? TELEMETRY_SCHEMA_VERSION
-        : hasWorkflows
-          ? WORKFLOWS_SCHEMA_VERSION
-          : schedules.length > 0
-            ? SCHEDULES_SCHEMA_VERSION
-            : CORE_SCHEMA_VERSION,
+      requiredVersion,
     );
-    this.workflowsMigrations = hasWorkflows
-      ? this.migrations
-      : new MigrationController(
-          this.pool,
-          tableName,
-          migrationsTableName,
-          WORKFLOWS_SCHEMA_VERSION,
-        );
-    this.workflowStore = new PgWorkflowStore(this.pool, tableName, traced);
+    const controllerFor = (version: number) =>
+      requiredVersion >= version
+        ? this.migrations
+        : new MigrationController(
+            this.pool,
+            tableName,
+            migrationsTableName,
+            version,
+          );
+    this.workflowsMigrations = controllerFor(WORKFLOWS_SCHEMA_VERSION);
+    this.childJobsMigrations = controllerFor(JOB_OUTPUT_SCHEMA_VERSION);
+    this.workflowStore = new PgWorkflowStore(
+      this.pool,
+      tableName,
+      traced,
+      (id) => this.store.cancel(id),
+    );
     this.workflowRunner = new WorkflowRunner({
       store: this.workflowStore,
       definitions: this.workflowDefinitions,
+      jobs: this.definitions,
+      jobStore: this.store,
+      ensureChildJobs: () =>
+        this.childJobsMigrations.ensure({ apply: this.settings.autoMigrate }),
       defaultBackoff: this.settings.backoff,
       defaultMaxAttempts: this.settings.defaultMaxAttempts,
       events: this.events,
@@ -437,23 +493,17 @@ export class Skiplane<
         this.workflowsMigrations.ensure({ apply: this.settings.autoMigrate }),
       assertOpen: (operation) => this.assertOpen(operation),
     });
-    this.schedulesMigrations =
-      schedules.length > 0
-        ? this.migrations
-        : new MigrationController(
-            this.pool,
-            tableName,
-            migrationsTableName,
-            SCHEDULES_SCHEMA_VERSION,
-          );
+    this.schedulesMigrations = controllerFor(SCHEDULES_SCHEMA_VERSION);
     if (schedules.length > 0) {
       this.scheduler = new Scheduler(
         this.pool,
         this.store,
+        this.workflowStore,
         tableName,
         schedules,
         this.events,
         () => this.validateSchedules(options.schedules ?? []),
+        () => this.schemaAtLeast(JOB_OUTPUT_SCHEMA_VERSION),
       );
     }
     if (options.listen ?? true) {
@@ -827,6 +877,11 @@ export class Skiplane<
               store: this.workflowStore,
               runner: this.workflowRunner,
               names: workflowNames,
+              sweepChildJobs: async () => {
+                if (this.schemaAtLeast(JOB_OUTPUT_SCHEMA_VERSION)) {
+                  await this.workflowStore.sweepChildJobs();
+                }
+              },
             }
           : undefined,
       externalSignal: options.signal,
@@ -947,6 +1002,7 @@ export class Skiplane<
     const declared = this.scheduler?.declared ?? new Set<string>();
     return rows.map((row) => ({
       name: row.name,
+      target: row.target ?? "job",
       kind: row.kind,
       cron: row.cron,
       timezone: row.timezone,
@@ -1041,6 +1097,9 @@ export class Skiplane<
       return null;
     }
     const dedupeKey = row.overlap === "skip" ? overlapKey(row.name) : null;
+    if (row.target === "workflow") {
+      return this.triggerWorkflowSchedule(row, dedupeKey, client);
+    }
     const insert = (traceContext: NewJob["traceContext"]) =>
       this.store.insert(
         [
@@ -1082,6 +1141,58 @@ export class Skiplane<
       client,
     );
     // The active run finished in between: it's fine to report no new run.
+    return { id: existing ?? id, deduplicated: true };
+  }
+
+  private async triggerWorkflowSchedule(
+    row: ScheduleRow,
+    dedupeKey: string | null,
+    client: Queryable,
+  ): Promise<EnqueueResult> {
+    await this.workflowsMigrations.ensure({ apply: this.settings.autoMigrate });
+    const insert = (traceContext: TraceCarrier | null) =>
+      this.workflowStore.insert(
+        [
+          {
+            id: null,
+            name: row.kind,
+            input: row.payload,
+            priority: row.priority,
+            maxAttempts: row.max_attempts,
+            dedupeKey,
+            runAt: null,
+            delayMs: 0,
+            parentId: null,
+            parentStepKey: null,
+            traceContext,
+          },
+        ],
+        client,
+      );
+    const { ids, inserted } = this.telemetry
+      ? await traced(
+          this.telemetry.enqueue({
+            type: "workflow",
+            name: row.kind,
+            operation: "triggerSchedule",
+            count: 1,
+          }),
+          (scope) => insert(scope.carrier),
+          (result) => ({
+            outcome: result.inserted.size > 0 ? "completed" : "deduplicated",
+            attributes: { "skiplane.schedule.name": row.name },
+          }),
+        )
+      : await insert(null);
+    const id = ids[0] as string;
+    if (inserted.has(id) || dedupeKey === null) {
+      return { id, deduplicated: false };
+    }
+    const existing = await this.workflowStore.findActiveByDedupeKey(
+      row.kind,
+      dedupeKey,
+      client,
+    );
     return { id: existing ?? id, deduplicated: true };
   }
 
@@ -1215,9 +1326,35 @@ export class Skiplane<
     await this.scheduler?.sync();
   }
 
+  /** Highest schema version any migration check of this instance has seen. */
+  private schemaAtLeast(version: number): boolean {
+    return [
+      this.migrations,
+      this.workflowsMigrations,
+      this.childJobsMigrations,
+      this.schedulesMigrations,
+    ].some((m) => (m.observedVersion ?? 0) >= version);
+  }
+
+  private scheduleTarget(
+    schedule: AnySchedule,
+  ): AnyJobContract | AnyWorkflowDefinition {
+    if ("workflow" in schedule && schedule.workflow !== undefined) {
+      const name = schedule.workflow.name;
+      const definition = this.workflowDefinitions.get(name);
+      if (!definition || definition !== schedule.workflow) {
+        throw new Error(
+          `Schedule "${schedule.name}": workflow "${name}" is not registered with this Skiplane.`,
+        );
+      }
+      return definition;
+    }
+    return this.resolve((schedule as ScheduleOf<AnyJobContract>).job);
+  }
+
   /** Checks what can be checked synchronously; payloads are validated before the first sync. */
   private resolveSchedules(
-    schedules: readonly ScheduleOf<AnyJobContract>[],
+    schedules: readonly AnySchedule[],
   ): ResolvedSchedule[] {
     const names = new Set<string>();
     return schedules.map((schedule) => {
@@ -1228,7 +1365,7 @@ export class Skiplane<
         throw new Error(`Duplicate schedule name: ${schedule.name}`);
       }
       names.add(schedule.name);
-      const definition = this.resolve(schedule.job);
+      const definition = this.scheduleTarget(schedule);
       const timezone = schedule.timezone ?? "UTC";
       const catchUp = schedule.catchUp ?? "latest";
       const overlap = schedule.overlap ?? "allow";
@@ -1248,12 +1385,16 @@ export class Skiplane<
           `Schedule "${schedule.name}": "${schedule.cron}" never fires.`,
         );
       }
+      const workflow = isWorkflowDefinition(definition);
       return {
         name: schedule.name,
+        target: workflow ? "workflow" : "job",
         kind: definition.name,
         cron: schedule.cron,
         timezone,
-        payload: schedule.payload,
+        payload: workflow
+          ? (schedule as WorkflowScheduleOf<AnyWorkflowDefinition>).input
+          : (schedule as ScheduleOf<AnyJobContract>).payload,
         priority: clampInt(
           "priority",
           schedule.priority,
@@ -1275,13 +1416,18 @@ export class Skiplane<
   }
 
   private async validateSchedules(
-    schedules: readonly ScheduleOf<AnyJobContract>[],
+    schedules: readonly AnySchedule[],
   ): Promise<void> {
     for (const schedule of schedules) {
-      const schema = this.resolve(schedule.job).schema;
+      const schema = this.scheduleTarget(schedule).schema;
       if (schema) {
         try {
-          await validatePayload(schema, schedule.payload);
+          await validatePayload(
+            schema,
+            "workflow" in schedule && schedule.workflow !== undefined
+              ? schedule.input
+              : (schedule as ScheduleOf<AnyJobContract>).payload,
+          );
         } catch (error) {
           throw new Error(
             `Schedule "${schedule.name}" has an invalid payload: ${

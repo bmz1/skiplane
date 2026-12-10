@@ -5,8 +5,8 @@ import {
   defineJob,
   type EnqueueResult,
   type Job,
-  type StandardSchemaV1,
   Skiplane,
+  type StandardSchemaV1,
 } from "../src/index.js";
 import { makeSkiplane, row, tableName, wait, waitFor } from "./helpers.js";
 import { testPool } from "./setup.js";

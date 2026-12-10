@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from "pg";
 
 import type { SafeEmitter } from "./emitter.js";
 import type { NewJob, PgQueueStore } from "./pg-store.js";
+import type { NewWorkflow, PgWorkflowStore } from "./pg-workflow-store.js";
 import { derivedIdentifier, quoteIdentifier } from "./sql.js";
 import type { WorkerEvents } from "./worker.js";
 
@@ -10,8 +11,12 @@ export type CatchUp = "latest" | "none" | "all";
 export type Overlap = "allow" | "skip";
 
 /** A schedule as `new Skiplane({ schedules })` declares it, after defaults. */
+export type ScheduleTarget = "job" | "workflow";
+
 export interface ResolvedSchedule {
   name: string;
+  target: ScheduleTarget;
+  /** Job kind or workflow name. */
   kind: string;
   cron: string;
   timezone: string;
@@ -24,6 +29,8 @@ export interface ResolvedSchedule {
 
 export interface ScheduleRow {
   name: string;
+  /** Present from schema version 7. */
+  target?: ScheduleTarget;
   kind: string;
   cron: string;
   timezone: string;
@@ -136,9 +143,15 @@ export function planTicks(
 
 export interface ScheduledRun {
   schedule: string;
+  /** Whether the tick enqueued a job or started a workflow. */
+  target: ScheduleTarget;
+  /** Job kind, or workflow name. */
   kind: string;
   scheduledFor: Date;
-  /** Null when `overlap: "skip"` skipped the tick because a run was active. */
+  /**
+   * Id of the job (or, for a workflow schedule, the workflow) the tick
+   * started. Null when `overlap: "skip"` skipped it because a run was active.
+   */
   jobId: string | null;
 }
 
@@ -159,11 +172,14 @@ export class Scheduler {
   public constructor(
     private readonly pool: Pool,
     private readonly store: PgQueueStore,
+    private readonly workflowStore: PgWorkflowStore,
     tableName: string,
     private readonly schedules: readonly ResolvedSchedule[],
     private readonly events: SafeEmitter<WorkerEvents>,
     /** Runs before the first sync, e.g. to validate payloads. */
     private readonly beforeSync: () => Promise<void> = async () => {},
+    /** Whether the table has the `target` column (schema version 7). */
+    private readonly hasTargets: () => boolean = () => false,
   ) {
     this.table = quoteIdentifier(schedulesTableName(tableName));
     this.names = schedules.map((s) => s.name);
@@ -212,18 +228,21 @@ export class Scheduler {
     const s = this.schedules;
     // A changed pattern or zone restarts the cursor from now; anything else
     // (payload, options) keeps it, so a deploy doesn't skip or repeat ticks.
+    // Without the `target` column (schema < 7) every schedule is a job one.
+    const targets = this.hasTargets();
+    const target = (prefix: string) => (targets ? `${prefix}target, ` : "");
     await this.pool.query(
       `INSERT INTO ${this.table} AS s
-         (name, kind, cron, timezone, payload, priority, max_attempts,
+         (name, ${target("")}kind, cron, timezone, payload, priority, max_attempts,
           catch_up, overlap, next_run_at)
-       SELECT name, kind, cron, timezone, payload::jsonb, priority, max_attempts,
+       SELECT name, ${target("")}kind, cron, timezone, payload::jsonb, priority, max_attempts,
               catch_up, overlap, next_run_at
        FROM unnest(
          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int[],
-         $7::int[], $8::text[], $9::text[], $10::timestamptz[]
+         $7::int[], $8::text[], $9::text[], $10::timestamptz[]${targets ? ", $11::text[]" : ""}
        ) AS i(name, kind, cron, timezone, payload, priority, max_attempts,
-              catch_up, overlap, next_run_at)
-       ON CONFLICT (name) DO UPDATE SET
+              catch_up, overlap, next_run_at${targets ? ", target" : ""})
+       ON CONFLICT (name) DO UPDATE SET${targets ? "\n         target = EXCLUDED.target," : ""}
          kind = EXCLUDED.kind,
          payload = EXCLUDED.payload,
          priority = EXCLUDED.priority,
@@ -236,10 +255,10 @@ export class Scheduler {
            WHEN s.cron = EXCLUDED.cron AND s.timezone = EXCLUDED.timezone
            THEN s.next_run_at ELSE EXCLUDED.next_run_at END,
          updated_at = NOW()
-       WHERE (s.kind, s.payload, s.priority, s.max_attempts, s.catch_up,
+       WHERE (${target("s.")}s.kind, s.payload, s.priority, s.max_attempts, s.catch_up,
               s.overlap, s.cron, s.timezone)
          IS DISTINCT FROM
-             (EXCLUDED.kind, EXCLUDED.payload, EXCLUDED.priority,
+             (${target("EXCLUDED.")}EXCLUDED.kind, EXCLUDED.payload, EXCLUDED.priority,
               EXCLUDED.max_attempts, EXCLUDED.catch_up, EXCLUDED.overlap,
               EXCLUDED.cron, EXCLUDED.timezone)`,
       [
@@ -254,6 +273,7 @@ export class Scheduler {
         s.map((x) => x.overlap),
         // Validated at construction: every declared pattern fires again.
         s.map((x) => nextTick(x.cron, x.timezone, now)),
+        ...(targets ? [s.map((x) => x.target)] : []),
       ],
     );
   }
@@ -302,37 +322,70 @@ export class Scheduler {
     );
 
     const jobs: NewJob[] = [];
-    const planned: Omit<ScheduledRun, "jobId">[] = [];
+    const workflows: NewWorkflow[] = [];
+    const plannedJobs: Omit<ScheduledRun, "jobId">[] = [];
+    const plannedWorkflows: Omit<ScheduledRun, "jobId">[] = [];
     const cursors: { name: string; next: Date | null; last: Date | null }[] =
       [];
     for (const row of rows) {
       const { ticks, next } = planTicks(row, row.db_now);
+      const target = row.target ?? "job";
       for (const tick of ticks) {
-        jobs.push({
-          kind: row.kind,
-          payload: row.payload,
-          priority: row.priority,
-          maxAttempts: row.max_attempts,
-          dedupeKey: row.overlap === "skip" ? overlapKey(row.name) : null,
-          runAt: tick,
-          delayMs: 0,
-        });
-        planned.push({
+        const dedupeKey = row.overlap === "skip" ? overlapKey(row.name) : null;
+        const run = {
           schedule: row.name,
+          target,
           kind: row.kind,
           scheduledFor: tick,
-        });
+        };
+        if (target === "workflow") {
+          workflows.push({
+            id: null,
+            name: row.kind,
+            input: row.payload,
+            priority: row.priority,
+            maxAttempts: row.max_attempts,
+            dedupeKey,
+            runAt: tick,
+            delayMs: 0,
+            parentId: null,
+            parentStepKey: null,
+          });
+          plannedWorkflows.push(run);
+        } else {
+          jobs.push({
+            kind: row.kind,
+            payload: row.payload,
+            priority: row.priority,
+            maxAttempts: row.max_attempts,
+            dedupeKey,
+            runAt: tick,
+            delayMs: 0,
+          });
+          plannedJobs.push(run);
+        }
       }
       cursors.push({ name: row.name, next, last: ticks.at(-1) ?? null });
     }
 
     const runs: ScheduledRun[] = [];
-    if (jobs.length > 0) {
-      const { ids, inserted } = await this.store.insert(jobs, client);
+    const record = (
+      planned: Omit<ScheduledRun, "jobId">[],
+      { ids, inserted }: { ids: string[]; inserted: Set<string> },
+    ) => {
       planned.forEach((run, i) => {
         const id = ids[i] as string;
         runs.push({ ...run, jobId: inserted.has(id) ? id : null });
       });
+    };
+    if (jobs.length > 0) {
+      record(plannedJobs, await this.store.insert(jobs, client));
+    }
+    if (workflows.length > 0) {
+      record(
+        plannedWorkflows,
+        await this.workflowStore.insert(workflows, client),
+      );
     }
 
     // A pattern that never fires again pauses its schedule.

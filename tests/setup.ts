@@ -1,5 +1,5 @@
 import { Pool } from "pg";
-import { beforeAll, afterAll } from "vitest";
+import { afterAll, beforeAll } from "vitest";
 
 declare global {
   var __TEST_POOL__: Pool | undefined;

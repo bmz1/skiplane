@@ -29,11 +29,17 @@ export interface JobContract<
   TName extends string = string,
   TInput = unknown,
   TPayload = TInput,
+  TOutput = void,
 > extends Readonly<JobOptions> {
   readonly name: TName;
   readonly schema?: StandardSchemaV1<TInput, TPayload>;
+  /**
+   * Validates what the handler returns. The result is stored on the job
+   * (`getJob(id).output`) and handed to a workflow that `ctx.invokeJob`ed it.
+   */
+  readonly output?: StandardSchemaV1<unknown, TOutput>;
   /** Type-only carrier for inference; never set at runtime. */
-  readonly "~types"?: { input: TInput; payload: TPayload };
+  readonly "~types"?: { input: TInput; payload: TPayload; output: TOutput };
 }
 
 /** A job kind with its handler: what a worker needs to run it. */
@@ -41,8 +47,10 @@ export interface JobDefinition<
   TName extends string = string,
   TInput = unknown,
   TPayload = TInput,
-> extends JobContract<TName, TInput, TPayload> {
-  readonly handler: JobHandler<TPayload, TName>;
+  TOutput = void,
+> extends JobContract<TName, TInput, TPayload, TOutput> {
+  // biome-ignore lint/suspicious/noExplicitAny: the handler's own return type is erased here
+  readonly handler: JobHandler<TPayload, TName, any>;
 }
 
 /** What `defineJob` returns without a `handler`. */
@@ -50,7 +58,10 @@ export interface UnhandledJob<
   TName extends string = string,
   TInput = unknown,
   TPayload = TInput,
-> extends JobContract<TName, TInput, TPayload> {
+  TOutput = void,
+  /** What the handler returns: the `output` schema's input. */
+  TReturn = TOutput,
+> extends JobContract<TName, TInput, TPayload, TOutput> {
   /**
    * The same job with its handler attached. Register either one with a
    * `Skiplane`, and enqueue with either: they name the same kind.
@@ -62,14 +73,14 @@ export interface UnhandledJob<
    * ```
    */
   handle(
-    handler: JobHandler<TPayload, TName>,
-  ): JobDefinition<TName, TInput, TPayload>;
+    handler: JobHandler<TPayload, TName, TReturn>,
+  ): JobDefinition<TName, TInput, TPayload, TOutput>;
 }
 
 // biome-ignore lint/suspicious/noExplicitAny: variance escape hatch for collections of definitions
-export type AnyJobDefinition = JobDefinition<any, any, any>;
+export type AnyJobDefinition = JobDefinition<any, any, any, any>;
 // biome-ignore lint/suspicious/noExplicitAny: variance escape hatch for collections of contracts
-export type AnyJobContract = JobContract<any, any, any>;
+export type AnyJobContract = JobContract<any, any, any, any>;
 
 export type InputOf<D extends AnyJobContract> = NonNullable<
   D["~types"]
@@ -77,6 +88,13 @@ export type InputOf<D extends AnyJobContract> = NonNullable<
 export type PayloadOf<D extends AnyJobContract> = NonNullable<
   D["~types"]
 >["payload"];
+/**
+ * What `ctx.invokeJob` resolves with: the `output` schema's output, else the
+ * handler's return type (as JSON: a `Date` arrives as a string).
+ */
+export type OutputOf<D extends AnyJobContract> = NonNullable<
+  D["~types"]
+>["output"];
 
 /** Distributes over a union of definitions: a `Job` discriminated by `kind`. */
 export type JobOf<D extends AnyJobContract> = D extends AnyJobContract
@@ -124,7 +142,64 @@ export function hasHandler(
  * Leave out `handler` to get a contract that producers can import without the
  * handler's dependencies, and attach the handler with `.handle(fn)` where jobs
  * run. Without a schema, pass the payload type: `defineJob<"x", Payload>("x")`.
+ * Add an `output` schema to validate and store what the handler returns.
  */
+export function defineJob<
+  const TName extends string,
+  TSchema extends StandardSchemaV1,
+  TOutputSchema extends StandardSchemaV1,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema: TSchema;
+    output: TOutputSchema;
+    handler: JobHandler<
+      StandardSchemaV1.InferOutput<TSchema>,
+      TName,
+      StandardSchemaV1.InferInput<TOutputSchema>
+    >;
+  },
+): JobDefinition<
+  TName,
+  StandardSchemaV1.InferInput<TSchema>,
+  StandardSchemaV1.InferOutput<TSchema>,
+  StandardSchemaV1.InferOutput<TOutputSchema>
+>;
+export function defineJob<
+  const TName extends string,
+  TSchema extends StandardSchemaV1,
+  TOutput = void,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema: TSchema;
+    output?: undefined;
+    handler: JobHandler<StandardSchemaV1.InferOutput<TSchema>, TName, TOutput>;
+  },
+): JobDefinition<
+  TName,
+  StandardSchemaV1.InferInput<TSchema>,
+  StandardSchemaV1.InferOutput<TSchema>,
+  TOutput
+>;
+export function defineJob<
+  const TName extends string,
+  TSchema extends StandardSchemaV1,
+  TOutputSchema extends StandardSchemaV1,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema: TSchema;
+    output: TOutputSchema;
+    handler?: undefined;
+  },
+): UnhandledJob<
+  TName,
+  StandardSchemaV1.InferInput<TSchema>,
+  StandardSchemaV1.InferOutput<TSchema>,
+  StandardSchemaV1.InferOutput<TOutputSchema>,
+  StandardSchemaV1.InferInput<TOutputSchema>
+>;
 export function defineJob<
   const TName extends string,
   TSchema extends StandardSchemaV1,
@@ -132,40 +207,83 @@ export function defineJob<
   name: TName,
   definition: JobOptions & {
     schema: TSchema;
-    handler: JobHandler<StandardSchemaV1.InferOutput<TSchema>, TName>;
+    output?: undefined;
+    handler?: undefined;
   },
-): JobDefinition<
+): UnhandledJob<
   TName,
   StandardSchemaV1.InferInput<TSchema>,
   StandardSchemaV1.InferOutput<TSchema>
 >;
 export function defineJob<
   const TName extends string,
-  TSchema extends StandardSchemaV1,
+  TOutputSchema extends StandardSchemaV1,
+  TPayload = unknown,
 >(
-  name: TName,
-  definition: JobOptions & { schema: TSchema; handler?: undefined },
-): UnhandledJob<
-  TName,
-  StandardSchemaV1.InferInput<TSchema>,
-  StandardSchemaV1.InferOutput<TSchema>
->;
-export function defineJob<const TName extends string, TPayload = unknown>(
   name: TName,
   definition: JobOptions & {
     schema?: undefined;
-    handler: JobHandler<TPayload, TName>;
+    output: TOutputSchema;
+    handler: JobHandler<
+      TPayload,
+      TName,
+      StandardSchemaV1.InferInput<TOutputSchema>
+    >;
   },
-): JobDefinition<TName, TPayload, TPayload>;
-export function defineJob<const TName extends string, TPayload = unknown>(
+): JobDefinition<
+  TName,
+  TPayload,
+  TPayload,
+  StandardSchemaV1.InferOutput<TOutputSchema>
+>;
+export function defineJob<
+  const TName extends string,
+  TPayload = unknown,
+  TOutput = void,
+>(
   name: TName,
-  definition?: JobOptions & { schema?: undefined; handler?: undefined },
-): UnhandledJob<TName, TPayload, TPayload>;
+  definition: JobOptions & {
+    schema?: undefined;
+    output?: undefined;
+    handler: JobHandler<TPayload, TName, TOutput>;
+  },
+): JobDefinition<TName, TPayload, TPayload, TOutput>;
+export function defineJob<
+  const TName extends string,
+  TOutputSchema extends StandardSchemaV1,
+  TPayload = unknown,
+>(
+  name: TName,
+  definition: JobOptions & {
+    schema?: undefined;
+    output: TOutputSchema;
+    handler?: undefined;
+  },
+): UnhandledJob<
+  TName,
+  TPayload,
+  TPayload,
+  StandardSchemaV1.InferOutput<TOutputSchema>,
+  StandardSchemaV1.InferInput<TOutputSchema>
+>;
+export function defineJob<
+  const TName extends string,
+  TPayload = unknown,
+  TOutput = void,
+>(
+  name: TName,
+  definition?: JobOptions & {
+    schema?: undefined;
+    output?: undefined;
+    handler?: undefined;
+  },
+): UnhandledJob<TName, TPayload, TPayload, TOutput>;
 export function defineJob(
   name: string,
   definition: JobOptions & {
     schema?: StandardSchemaV1;
-    handler?: JobHandler<unknown>;
+    output?: StandardSchemaV1;
+    handler?: JobHandler<unknown, string, unknown>;
   } = {},
 ): AnyJobContract {
   if (!name) {
@@ -178,21 +296,22 @@ export function defineJob(
     return Object.freeze({ ...definition, name });
   }
   const { handler: _handler, ...options } = definition;
-  const contract: UnhandledJob<string> = Object.freeze({
-    ...options,
-    name,
-    handle(handler: JobHandler<unknown>): AnyJobDefinition {
-      if (typeof handler !== "function") {
-        throw new Error(`Job "${name}": handler must be a function.`);
-      }
-      return Object.freeze({
-        ...options,
-        name,
-        handler,
-        [CONTRACT]: contract,
-      }) as AnyJobDefinition;
-    },
-  });
+  const contract: UnhandledJob<string, unknown, unknown, unknown> =
+    Object.freeze({
+      ...options,
+      name,
+      handle(handler: JobHandler<unknown, string, unknown>): AnyJobDefinition {
+        if (typeof handler !== "function") {
+          throw new Error(`Job "${name}": handler must be a function.`);
+        }
+        return Object.freeze({
+          ...options,
+          name,
+          handler,
+          [CONTRACT]: contract,
+        }) as AnyJobDefinition;
+      },
+    });
   return contract;
 }
 

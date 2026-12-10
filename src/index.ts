@@ -8,6 +8,7 @@ export {
   type JobContract,
   type JobDefinition,
   type JobOf,
+  type OutputOf,
   type PayloadOf,
   retry,
   type UnhandledJob,
@@ -44,14 +45,16 @@ export {
   type EnqueueBatchItem,
   type EnqueueOptions,
   type EnqueueResult,
+  type RetentionOptions,
   type Schedule,
   type ScheduleInfo,
   type ScheduleOf,
   Skiplane,
   type SkiplaneEvents,
   type SkiplaneOptions,
-  type RetentionOptions,
   type Worker,
+  type WorkflowSchedule,
+  type WorkflowScheduleOf,
   type WorkOptions,
 } from "./skiplane.js";
 export type {
@@ -85,6 +88,8 @@ export type {
 } from "./workflow-client.js";
 export type {
   AnyWorkflowDefinition,
+  InvokeJobOptions,
+  RaceResult,
   SignalWaitResult,
   StepContext,
   StepOptions,

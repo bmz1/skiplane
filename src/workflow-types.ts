@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 
+import type { AnyJobContract, InputOf, OutputOf } from "./define-job.js";
 import type { StandardSchemaV1 } from "./internal/standard-schema.js";
 import type { Backoff, FailResult, RetryResult } from "./types.js";
 
@@ -46,12 +47,15 @@ export type WorkflowStepKind =
   | "transaction"
   | "sleep"
   | "signal"
-  | "workflow";
+  | "workflow"
+  | "job"
+  | "race";
 
 export interface WorkflowStep {
   key: string;
   kind: WorkflowStepKind;
-  status: "waiting" | "completed" | "failed";
+  /** `cancelled`: a wait in a `ctx.race` branch that lost. */
+  status: "waiting" | "completed" | "failed" | "cancelled";
   attempts: number;
   /** The stored (JSON) result of a completed step. */
   output: unknown;
@@ -59,7 +63,7 @@ export interface WorkflowStep {
   /** Sleep deadline, signal timeout, or next retry of a failing step. */
   wakeAt: Date | null;
   signalName: string | null;
-  /** Child workflow id of an `invokeWorkflow` step. */
+  /** Child workflow or job id of an `invokeWorkflow` / `invokeJob` step. */
   childId: string | null;
   createdAt: Date;
   completedAt: Date | null;
@@ -171,11 +175,59 @@ export interface WorkflowContext {
     options?: { priority?: number; maxAttempts?: number },
   ): Promise<WorkflowOutputOf<D>>;
 
+  /**
+   * Enqueues `job` (a kind registered in `jobs`) as a child, exactly once
+   * per key, and waits for it without holding a worker slot: the job runs on
+   * whichever worker runs its kind, with its own retries, timeout and
+   * priority. Resolves with what the handler returned (decoded by the kind's
+   * `output` schema, else as JSON); throws `WorkflowStepError` if the job
+   * fails for good or is cancelled. Needs schema version 7.
+   */
+  invokeJob<D extends AnyJobContract>(
+    key: string,
+    job: D,
+    payload: InputOf<D>,
+    options?: InvokeJobOptions,
+  ): Promise<OutputOf<D>>;
+
   /** `Promise.all`, for symmetry: every branch's steps run in this turn. */
   all<const T extends readonly unknown[]>(
     branches: T,
   ): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }>;
+
+  /**
+   * Runs named branches concurrently and resolves with the first to finish:
+   * `{ winner, value }`. The winner is checkpointed under `key`, so every
+   * later turn returns the same result without running the branches again.
+   * Waits left in losing branches (sleeps, signal waits, child jobs and
+   * workflows) are cancelled; steps they already completed stay completed.
+   * Each branch gets its own `ctx`: use it, not the outer one, inside the
+   * branch. Unlike `Promise.race`, this is replay-safe. If the first branch
+   * to finish throws `WorkflowStepError`, that is checkpointed too.
+   */
+  race<
+    const T extends Record<string, (ctx: WorkflowContext) => Promise<unknown>>,
+  >(key: string, branches: T): Promise<RaceResult<T>>;
 }
+
+export interface InvokeJobOptions {
+  /** Default: the job's `priority`, else 0. */
+  priority?: number;
+  /** Default: the job's `maxAttempts`, else `defaultMaxAttempts`. */
+  maxAttempts?: number;
+  /** Delay before the job becomes runnable, relative to the database clock. */
+  delayMs?: number;
+}
+
+/** What `ctx.race` resolves with: discriminated by `winner`. */
+export type RaceResult<
+  T extends Record<string, (ctx: WorkflowContext) => Promise<unknown>>,
+> = {
+  [K in keyof T & string]: {
+    winner: K;
+    value: Awaited<ReturnType<T[K]>>;
+  };
+}[keyof T & string];
 
 export type WorkflowHandler<TInput, TOutput, TName extends string = string> = (
   run: WorkflowRun<TInput, TName>,

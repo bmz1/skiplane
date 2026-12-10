@@ -63,7 +63,8 @@ export interface EnqueueInfo {
     | "enqueueBatch"
     | "triggerSchedule"
     | "start"
-    | "invokeWorkflow";
+    | "invokeWorkflow"
+    | "invokeJob";
   /** Rows inserted by this call. */
   count: number;
 }
