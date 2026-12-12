@@ -15,6 +15,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { Pool } from "pg";
+import { benchTelemetry } from "./otel.js";
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
@@ -60,6 +61,7 @@ const producer = new Skiplane({
   pool: producerPool,
   tableName: table,
   jobs: kinds.map((k) => defineJob(k, { handler: () => {} })),
+  ...(await benchTelemetry(src)),
   ...extraOptions,
 });
 await producer.runMigrations();

@@ -15,8 +15,8 @@ import {
   PayloadValidationError,
   retry,
   Skiplane,
-  type StandardSchemaV1,
   StalledJobError,
+  type StandardSchemaV1,
 } from "../src/index.js";
 import { Notifier } from "../src/internal/notifier.js";
 import { makeSkiplane, row, tableName, wait, waitFor } from "./helpers.js";
@@ -535,10 +535,13 @@ describe("leases", () => {
     const job = defineJob("hb", {
       handler: async () => {
         runs += 1;
-        await wait(500);
+        // Several leases long, so only heartbeats keep the job owned.
+        await wait(1_200);
       },
     });
-    const s = makeSkiplane({ jobs: [job], leaseMs: 120 });
+    // 120 ms leases expired during event-loop stalls on loaded CI runners
+    // (coverage on), letting the other worker re-claim the job.
+    const s = makeSkiplane({ jobs: [job], leaseMs: 300 });
     const { id } = await s.enqueue(job, undefined);
     s.work({ concurrency: 2 });
     s.work({ concurrency: 2 });
@@ -865,7 +868,7 @@ describe("schema", () => {
 });
 
 describe("admin", () => {
-  it("cancel, retry, prune, metrics", async () => {
+  it("cancel, requeue, prune, metrics", async () => {
     const boom = defineJob("boom", {
       maxAttempts: 1,
       handler: async () => {
@@ -896,8 +899,8 @@ describe("admin", () => {
     expect((await s.metrics("boom")).statusCounts.failed).toBe(1);
     expect(m.stalled).toBe(0);
 
-    expect(await s.retry(failed.id, { delayMs: 60_000 })).toBe(true);
-    expect(await s.retry(ok.id)).toBe(false);
+    expect(await s.requeue(failed.id, { delayMs: 60_000 })).toBe(true);
+    expect(await s.requeue(ok.id)).toBe(false);
     const requeued = await s.getJob(failed.id);
     expect([requeued?.status, requeued?.attempts]).toEqual(["queued", 0]);
 
@@ -1306,10 +1309,14 @@ describe("regression edge cases", () => {
 describe("shared tables and connections", () => {
   it("releases a reused LISTEN connection after each subscription", async () => {
     const pool = new Pool({ connectionString: testConnectionString, max: 1 });
-    const notifier = new Notifier(pool, "review_listen", () => {});
+    const notifier = new Notifier(pool, ["review_listen"], () => {});
     try {
       for (let i = 0; i < 2; i++) {
-        const unsubscribe = notifier.subscribe(new Set(["noop"]), () => {});
+        const unsubscribe = notifier.subscribe(
+          "review_listen",
+          new Set(["noop"]),
+          () => {},
+        );
         await notifier.ready();
         expect(pool.idleCount).toBe(0);
         unsubscribe();
@@ -1370,6 +1377,7 @@ describe("shared tables and connections", () => {
       await client.query("ROLLBACK");
       await client.query("BEGIN");
       await app.enqueueMany(noop, [1, 2], { client });
+      await app.enqueueBatch([{ job: noop, payload: 3 }], { client });
       expect(await app.triggerSchedule("daily", { client })).toMatchObject({
         deduplicated: false,
       });

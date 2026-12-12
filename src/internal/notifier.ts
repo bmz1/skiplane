@@ -2,7 +2,11 @@ import type { Notification, Pool, PoolClient } from "pg";
 
 import { quoteIdentifier } from "./sql.js";
 
-type Subscriber = { kinds: ReadonlySet<string>; wake: () => void };
+type Subscriber = {
+  channel: string;
+  kinds: ReadonlySet<string>;
+  wake: () => void;
+};
 
 /**
  * One LISTEN connection shared by every worker of a Skiplane instance. It
@@ -24,13 +28,19 @@ export class Notifier {
 
   public constructor(
     private readonly pool: Pool,
-    private readonly channel: string,
+    /** Every channel LISTENed on: the job channel, plus the workflow one when workflows exist. */
+    private readonly channels: readonly string[],
     private readonly onError: (error: unknown) => void,
     private reconnectDelayMs = 1_000,
   ) {}
 
-  public subscribe(kinds: ReadonlySet<string>, wake: () => void): () => void {
-    const subscriber = { kinds, wake };
+  /** Wakes `wake` for NOTIFYs on `channel` whose payload is one of `kinds`. */
+  public subscribe(
+    channel: string,
+    kinds: ReadonlySet<string>,
+    wake: () => void,
+  ): () => void {
+    const subscriber = { channel, kinds, wake };
     this.subscribers.add(subscriber);
     this.closed = false;
     void this.connect();
@@ -90,7 +100,9 @@ export class Notifier {
       this.released.delete(client);
       client.on("notification", this.dispatch);
       client.on("error", (error) => this.drop(client, error));
-      await client.query(`LISTEN ${quoteIdentifier(this.channel)}`);
+      for (const channel of this.channels) {
+        await client.query(`LISTEN ${quoteIdentifier(channel)}`);
+      }
       if (this.closed) {
         await this.unlistenAndRelease(client);
         return;
@@ -114,7 +126,7 @@ export class Notifier {
     client.removeAllListeners("error");
     client.on("error", ignoreError); // late socket errors during/after UNLISTEN
     try {
-      await client.query(`UNLISTEN ${quoteIdentifier(this.channel)}`);
+      await client.query("UNLISTEN *");
       client.off("error", ignoreError);
       client.release();
     } catch (error) {
@@ -147,11 +159,11 @@ export class Notifier {
   }
 
   private readonly dispatch = (message: Notification): void => {
-    if (message.channel !== this.channel) {
-      return;
-    }
     for (const subscriber of this.subscribers) {
-      if (!message.payload || subscriber.kinds.has(message.payload)) {
+      if (
+        subscriber.channel === message.channel &&
+        (!message.payload || subscriber.kinds.has(message.payload))
+      ) {
         subscriber.wake();
       }
     }

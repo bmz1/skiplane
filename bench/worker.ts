@@ -2,6 +2,7 @@
 // Imports skiplane from SKIPLANE_SRC so the same harness can measure any checkout.
 import { pathToFileURL } from "node:url";
 import { Pool } from "pg";
+import { benchTelemetry } from "./otel.js";
 
 interface WorkerArgs {
   src: string;
@@ -20,6 +21,7 @@ interface WorkerArgs {
 
 const args = JSON.parse(process.argv[2] as string) as WorkerArgs;
 const mod = await import(pathToFileURL(`${args.src}/index.ts`).href);
+const telemetry = await benchTelemetry(args.src);
 const { Skiplane, defineJob } = mod;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -39,6 +41,7 @@ const skiplane = new Skiplane({
   tableName: args.table,
   listen: args.listen,
   pollIntervalMs: args.pollIntervalMs,
+  ...telemetry,
   ...args.options,
 });
 skiplane.on("error", ({ error }: { error: unknown }) => {

@@ -2,6 +2,7 @@ import type { Pool } from "pg";
 import type { Queryable } from "../types.js";
 
 import { SchemaNotMigratedError } from "../errors.js";
+import { workflowTableNames } from "./pg-workflow-store.js";
 import { schedulesTableName } from "./scheduler.js";
 import {
   assertValidIdentifier,
@@ -21,6 +22,15 @@ export const DEFAULT_TABLE_NAME = "skiplane_jobs";
 export const CORE_SCHEMA_VERSION = 3;
 /** Schema version `schedules` need (the schedules table). */
 export const SCHEDULES_SCHEMA_VERSION = 4;
+/** Schema version `workflows` need (workflow, step and signal tables). */
+export const WORKFLOWS_SCHEMA_VERSION = 5;
+/** Schema version `telemetry` needs (the `trace_context` columns). */
+export const TELEMETRY_SCHEMA_VERSION = 6;
+/**
+ * Schema version job `output`, `ctx.invokeJob` and schedules that start
+ * workflows need (output and parent columns on jobs, schedule targets).
+ */
+export const JOB_OUTPUT_SCHEMA_VERSION = 7;
 
 export function resolveTableNames(options: {
   tableName?: string;
@@ -38,7 +48,9 @@ export interface MigrationStatus {
   /** Highest applied version, `0` when the migrations table doesn't exist. */
   currentVersion: number;
   /**
-   * Version this instance needs: the job queue needs 3, `schedules` need 4.
+   * Version this instance needs: the job queue needs 3, `schedules` need 4,
+   * `workflows` need 5, `telemetry` needs 6, job `output` and schedules that
+   * start workflows need 7.
    * The CLI requires every migration this build ships.
    */
   requiredVersion: number;
@@ -112,6 +124,8 @@ export class MigrationController {
   public readonly requiredVersion: number;
   private pending?: Promise<void>;
   private complete = false;
+  /** Schema version seen by the last successful `ensure`, if any. */
+  public observedVersion: number | undefined;
 
   public constructor(
     private readonly pool: Pool,
@@ -217,6 +231,7 @@ export class MigrationController {
 
   private async verify(client?: Queryable): Promise<void> {
     const currentVersion = await this.currentVersion(client);
+    if (!client) this.observedVersion = currentVersion;
     if (currentVersion < this.requiredVersion) {
       throw new SchemaNotMigratedError({
         currentVersion,
@@ -273,6 +288,7 @@ export class MigrationController {
           throw error;
         }
       }
+      this.observedVersion = this.latestId;
     } catch (error) {
       if (!locked) {
         releaseError =
@@ -303,6 +319,10 @@ export class MigrationController {
 function buildMigrations(tableName: string): Migration[] {
   const t = quoteIdentifier(tableName);
   const s = quoteIdentifier(schedulesTableName(tableName));
+  const wfNames = workflowTableNames(tableName);
+  const w = quoteIdentifier(wfNames.workflows);
+  const ws = quoteIdentifier(wfNames.steps);
+  const wsig = quoteIdentifier(wfNames.signals);
   const idx = (suffix: string) =>
     quoteIdentifier(derivedIdentifier(tableName, suffix));
 
@@ -386,6 +406,114 @@ function buildMigrations(tableName: string): Migration[] {
         )`,
         `CREATE INDEX ${idx("schedules_due_idx")}
           ON ${s} (next_run_at) WHERE NOT paused`,
+      ],
+    },
+    // Only instances with `workflows` require it (WORKFLOWS_SCHEMA_VERSION).
+    // Separate tables: the job table, its indexes and JobStatus are untouched.
+    {
+      id: 5,
+      name: "add_workflows",
+      statements: [
+        `CREATE TABLE ${w} (
+          id UUID PRIMARY KEY,
+          name TEXT NOT NULL,
+          input JSONB NOT NULL,
+          output JSONB,
+          status TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 0,
+          dedupe_key TEXT,
+          generation INTEGER NOT NULL DEFAULT 1,
+          parent_id UUID REFERENCES ${w} (id) ON DELETE SET NULL,
+          parent_step_key TEXT,
+          cancel_requested BOOLEAN NOT NULL DEFAULT FALSE,
+          available_at TIMESTAMPTZ,
+          locked_by UUID,
+          locked_until TIMESTAMPTZ,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL,
+          turns INTEGER NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          started_at TIMESTAMPTZ,
+          finished_at TIMESTAMPTZ,
+          last_error TEXT
+        )`,
+        // Runnable: queued, or waiting with a deadline. Untimed waits
+        // (available_at IS NULL) stay out of the index entirely.
+        `CREATE INDEX ${idx("wf_claim_idx")}
+          ON ${w} (name, priority DESC, available_at, created_at)
+          WHERE status IN ('queued', 'waiting') AND available_at IS NOT NULL`,
+        `CREATE INDEX ${idx("wf_lease_idx")}
+          ON ${w} (locked_until) WHERE status = 'running'`,
+        `CREATE UNIQUE INDEX ${idx("wf_dedupe_idx")}
+          ON ${w} (name, dedupe_key)
+          WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running', 'waiting')`,
+        `CREATE INDEX ${idx("wf_finished_idx")}
+          ON ${w} (finished_at) WHERE status IN ('completed', 'failed', 'cancelled')`,
+        `CREATE INDEX ${idx("wf_parent_idx")}
+          ON ${w} (parent_id) WHERE parent_id IS NOT NULL`,
+        `CREATE TABLE ${ws} (
+          workflow_id UUID NOT NULL REFERENCES ${w} (id) ON DELETE CASCADE,
+          step_key TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          output JSONB,
+          error TEXT,
+          wake_at TIMESTAMPTZ,
+          signal_name TEXT,
+          child_id UUID,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          completed_at TIMESTAMPTZ,
+          PRIMARY KEY (workflow_id, step_key)
+        )`,
+        `CREATE TABLE ${wsig} (
+          id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+          workflow_id UUID NOT NULL REFERENCES ${w} (id) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          payload JSONB NOT NULL,
+          dedupe_key TEXT,
+          consumed_by TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          consumed_at TIMESTAMPTZ
+        )`,
+        // Full (not partial): also serves the cascade from a workflow delete.
+        `CREATE INDEX ${idx("wf_sig_idx")}
+          ON ${wsig} (workflow_id, name, id)`,
+        `CREATE UNIQUE INDEX ${idx("wf_sig_dedupe_idx")}
+          ON ${wsig} (workflow_id, name, dedupe_key)
+          WHERE dedupe_key IS NOT NULL`,
+      ],
+    },
+    // Only instances with `telemetry` require it (TELEMETRY_SCHEMA_VERSION).
+    // Nullable, no default: a catalog-only change, no table rewrite.
+    {
+      id: 6,
+      name: "add_trace_context",
+      statements: [
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
+        `ALTER TABLE ${w} ADD COLUMN IF NOT EXISTS trace_context JSONB`,
+      ],
+    },
+    // Required by instances with job `output` or workflow schedules
+    // (JOB_OUTPUT_SCHEMA_VERSION), and by `ctx.invokeJob` when first used.
+    // Nullable columns without defaults: catalog-only, no table rewrite. The
+    // job claim, lease and settle SQL never reads them.
+    {
+      id: 7,
+      name: "add_job_output",
+      statements: [
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS output JSONB`,
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS parent_workflow_id UUID`,
+        `ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS parent_step_key TEXT`,
+        `CREATE INDEX ${idx("parent_wf_idx")}
+          ON ${t} (parent_workflow_id) WHERE parent_workflow_id IS NOT NULL`,
+        // Waiting `ctx.invokeJob` steps, for the sweep that resolves children
+        // finished by a worker that could not wake the parent itself.
+        `CREATE INDEX ${idx("wf_steps_job_idx")}
+          ON ${ws} (child_id) WHERE kind = 'job' AND status = 'waiting'`,
+        `ALTER TABLE ${s} ADD COLUMN IF NOT EXISTS target TEXT NOT NULL DEFAULT 'job'`,
       ],
     },
   ];

@@ -2,19 +2,21 @@ import { randomUUID } from "node:crypto";
 import { afterEach } from "vitest";
 
 import {
-  type AnyJobDefinition,
+  type AnyJobContract,
+  type AnyWorkflowDefinition,
   Skiplane,
   type SkiplaneOptions,
 } from "../src/index.js";
 import { testPool } from "./setup.js";
 
 const tables = new Set<string>();
-const instances = new Set<Skiplane<readonly AnyJobDefinition[]>>();
+const instances = new Set<{ close(): Promise<void> }>();
 
 afterEach(async () => {
   for (const s of instances) await s.close();
   instances.clear();
-  for (const t of tables) await testPool.query(`DROP TABLE IF EXISTS "${t}"`);
+  for (const t of tables)
+    await testPool.query(`DROP TABLE IF EXISTS "${t}" CASCADE`);
   tables.clear();
 });
 
@@ -43,22 +45,28 @@ export function tableName(): string {
   tables.add(name);
   tables.add(`${name}_migrations`);
   tables.add(`${name}_schedules`);
+  tables.add(`${name}_wf_signals`);
+  tables.add(`${name}_wf_steps`);
+  tables.add(`${name}_workflows`);
   return name;
 }
 
-export function makeSkiplane<const J extends readonly AnyJobDefinition[]>(
-  options: Omit<SkiplaneOptions<J>, "pool"> & {
-    pool?: SkiplaneOptions<J>["pool"];
+export function makeSkiplane<
+  const J extends readonly AnyJobContract[] = readonly [],
+  const W extends readonly AnyWorkflowDefinition[] = readonly [],
+>(
+  options: Omit<SkiplaneOptions<J, W>, "pool"> & {
+    pool?: SkiplaneOptions<J, W>["pool"];
   },
-): Skiplane<J> {
-  const skiplane = new Skiplane<J>({
+): Skiplane<J, W> {
+  const skiplane = new Skiplane<J, W>({
     pool: testPool,
     tableName: options.tableName ?? tableName(),
     pollIntervalMs: 20,
     backoff: () => 10,
     ...options,
   });
-  instances.add(skiplane as unknown as Skiplane<readonly AnyJobDefinition[]>);
+  instances.add(skiplane);
   return skiplane;
 }
 
