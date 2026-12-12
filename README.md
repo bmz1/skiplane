@@ -557,6 +557,12 @@ turns. Use `ctx.race(key, …)`, which records the winner.
 <details open>
 <summary><b>Transactional enqueue (outbox pattern)</b></summary>
 
+For frequent transactional enqueues, call `await skiplane.runMigrations()`
+at startup (or `verifyMigrations()` with `autoMigrate: false`). Otherwise,
+first-use schema checks use the supplied client and repeat until the instance
+has verified the schema outside a caller-owned transaction. This keeps a
+rollback from leaving the instance with stale migration state.
+
 Pass the client of your transaction. The job, and the `NOTIFY` that wakes
 workers, become visible only on `COMMIT`. On `ROLLBACK`, nothing happened.
 
@@ -1018,7 +1024,7 @@ With `autoMigrate: false` the schema is only read; see
 | `enqueueBatch(items, { client? }?)` | `{ id, deduplicated }[]` | One `INSERT` across kinds. Each item is `{ job, payload, ...options }` with every `enqueue` option but `client`. |
 | `work(options?)` | `Worker` | Runs the registered kinds that have a handler. Options: `kinds`, `workflows`, `concurrency` (default 1, shared by jobs and workflows), `pollIntervalMs`, `signal`. |
 | `workflows` | `WorkflowClient` | `start`, `signal`, `get`, `waitForResult`, `cancel`, `prune`, `metrics`. See [Durable workflows](#durable-workflows). |
-| `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema; `output` for kinds with an `output` schema and for workflow children. |
+| `getJob(id)` | `Job \| null` | Returns `null` for missing rows or unregistered kinds. Payload decoded with the kind's schema, `output` for kinds with an `output` schema and for workflow children. |
 | `cancel(id)` | `boolean` | `queued` becomes `cancelled`. A workflow waiting on it with `ctx.invokeJob` gets a `WorkflowStepError`. |
 | `requeue(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. `retry(id)` is a deprecated alias, removed in 3.0. |
 | `prune({ olderThanMs, statuses?, kind?, batchSize? })` | `number` | Statuses default to `completed` and `cancelled`. |

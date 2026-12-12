@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { Pool } from "pg";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import {
@@ -17,8 +18,9 @@ import {
   StalledJobError,
   type StandardSchemaV1,
 } from "../src/index.js";
+import { Notifier } from "../src/internal/notifier.js";
 import { makeSkiplane, row, tableName, wait, waitFor } from "./helpers.js";
-import { testPool } from "./setup.js";
+import { testConnectionString, testPool } from "./setup.js";
 
 const Email: StandardSchemaV1<{ to: string }, { to: string }> = {
   "~standard": {
@@ -295,10 +297,10 @@ describe("dedupe", () => {
     await s.runMigrations();
     const store = (
       s as unknown as {
-        store: { insert: unknown; findActiveByDedupeKey: unknown };
+        store: { insertKind: unknown; findActiveByDedupeKey: unknown };
       }
     ).store;
-    store.insert = async () => ({ ids: ["x"], inserted: new Set() });
+    store.insertKind = async () => [];
     store.findActiveByDedupeKey = async () => null;
     await expect(
       s.enqueue(noop, undefined, { dedupeKey: "k" }),
@@ -310,6 +312,11 @@ describe("dedupe", () => {
 });
 
 describe("handler results", () => {
+  it("rejects non-finite retry delays before they reach a settlement batch", () => {
+    expect(() => retry({ delayMs: NaN })).toThrow(RangeError);
+    expect(() => retry({ delayMs: Infinity })).toThrow(RangeError);
+  });
+
   it("retry() reschedules without consuming an attempt", async () => {
     let calls = 0;
     const job = defineJob("r", {
@@ -638,6 +645,10 @@ describe("batched outcomes", () => {
       "query",
     );
     const results = await Promise.all([
+      store.complete(
+        { id: a, token: "00000000-0000-0000-0000-000000000000" },
+        false,
+      ),
       store.complete(lease(a), false),
       store.complete(lease(b), true),
       store.fail(lease(c), "boom"),
@@ -650,7 +661,7 @@ describe("batched outcomes", () => {
     ]);
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
-    expect(results).toEqual([true, true, true, true, false]);
+    expect(results).toEqual([false, true, true, true, true, false]);
 
     const ra = await row(table, a);
     expect(ra.status).toBe("completed");
@@ -1211,6 +1222,7 @@ describe("regression edge cases", () => {
     };
 
     const { id } = await s1.enqueue(job1, undefined);
+    const original = await s1.getJob(id);
     const w1 = s1.work();
     await waitFor(() => claimEntered);
     const stopping = w1.stop();
@@ -1230,7 +1242,10 @@ describe("regression edge cases", () => {
     );
     expect(s1Ran).toBe(0);
     expect(s2Ran).toBe(1);
-    expect((await s2.getJob(id))?.attempts).toBe(1);
+    expect(await s2.getJob(id)).toMatchObject({
+      attempts: 1,
+      availableAt: original?.availableAt,
+    });
     await w2.stop();
   });
 
@@ -1288,5 +1303,122 @@ describe("regression edge cases", () => {
     s.work();
     await waitFor(async () => (await s.getJob(id))?.status === "failed");
     expect(failedPayloads[0]).toBeInstanceOf(Date);
+  });
+});
+
+describe("shared tables and connections", () => {
+  it("releases a reused LISTEN connection after each subscription", async () => {
+    const pool = new Pool({ connectionString: testConnectionString, max: 1 });
+    const notifier = new Notifier(pool, ["review_listen"], () => {});
+    try {
+      for (let i = 0; i < 2; i++) {
+        const unsubscribe = notifier.subscribe(
+          "review_listen",
+          new Set(["noop"]),
+          () => {},
+        );
+        await notifier.ready();
+        expect(pool.idleCount).toBe(0);
+        unsubscribe();
+        await notifier.close();
+        expect(pool.idleCount).toBe(1);
+      }
+    } finally {
+      await notifier.close();
+      await pool.end();
+    }
+  });
+
+  it("only returns registered kinds from getJob", async () => {
+    const table = tableName();
+    const producer = makeSkiplane({ jobs: [noop], tableName: table });
+    const reader = makeSkiplane({ jobs: [], tableName: table });
+    const { id } = await producer.enqueue(noop, 1);
+    expect(await reader.getJob(id)).toBeNull();
+  });
+
+  it("skips a retry in progress when pruning", async () => {
+    const table = tableName();
+    const app = makeSkiplane({ jobs: [noop], tableName: table });
+    const { id } = await app.enqueue(noop, null);
+    await app.cancel(id);
+    const client = await testPool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        `UPDATE "${table}" SET status='queued', finished_at=NULL WHERE id=$1`,
+        [id],
+      );
+      expect(await app.prune({ olderThanMs: 0 })).toBe(0);
+      await client.query("COMMIT");
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    expect((await app.getJob(id))?.status).toBe("queued");
+  });
+
+  it("uses the last connection for transactional first use, including after rollback", async () => {
+    const pool = new Pool({
+      connectionString: testConnectionString,
+      max: 1,
+      connectionTimeoutMillis: 1000,
+    });
+    const app = makeSkiplane({
+      pool,
+      jobs: [noop],
+      schedules: [{ job: noop, name: "daily", cron: "@daily" }],
+    });
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await app.enqueue(noop, 1, { client });
+      await app.triggerSchedule("daily", { client });
+      await client.query("ROLLBACK");
+      await client.query("BEGIN");
+      await app.enqueueMany(noop, [1, 2], { client });
+      await app.enqueueBatch([{ job: noop, payload: 3 }], { client });
+      expect(await app.triggerSchedule("daily", { client })).toMatchObject({
+        deduplicated: false,
+      });
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+      await pool.end();
+    }
+  });
+
+  it("aborts expired leases even if the renewal never settles", async () => {
+    let signal: AbortSignal | undefined;
+    const job = defineJob("blocked", {
+      handler: async (_, ctx) => {
+        signal = ctx.signal;
+        await waitFor(() => ctx.signal.aborted, 1500);
+      },
+    });
+    const app = makeSkiplane({
+      jobs: [job],
+      leaseMs: 150,
+      pollIntervalMs: 5000,
+      listen: false,
+    });
+    const { store } = app as unknown as {
+      store: { extendLeases: () => Promise<Set<string>> };
+    };
+    store.extendLeases = () => new Promise(() => {});
+    await app.enqueue(job, null);
+    app.work();
+    await waitFor(() => signal?.aborted, 1000);
+    expect(signal?.reason).toBeInstanceOf(LeaseLostError);
+  });
+
+  it("isolates NUL bytes in errors from other jobs in a batch", async () => {
+    const bad = defineJob("bad", { handler: () => fail("bad\0error") });
+    const app = makeSkiplane({ jobs: [bad, noop] });
+    const { id } = await app.enqueue(noop, null);
+    const other = await app.enqueue(bad, null);
+    app.work({ concurrency: 2 });
+    await waitFor(async () => (await app.getJob(id))?.status === "completed");
+    expect((await app.getJob(other.id))?.lastError).toContain("bad\\0error");
   });
 });

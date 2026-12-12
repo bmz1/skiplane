@@ -324,6 +324,9 @@ const RESULT = Symbol.for("skiplane.jobResult");
 export function retry(
   options: { delayMs?: number; reason?: string; countAttempt?: boolean } = {},
 ): RetryResult {
+  if (!Number.isFinite(options.delayMs ?? 0)) {
+    throw new RangeError("delayMs must be a finite number.");
+  }
   return {
     [RESULT]: true,
     type: "retry",

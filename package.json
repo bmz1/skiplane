@@ -1,6 +1,6 @@
 {
   "name": "skiplane",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Jobs, cron and durable workflows on the Postgres you already run. One typed TypeScript library: SKIP LOCKED, LISTEN/NOTIFY, leases, transactional enqueue, Standard Schema.",
   "type": "module",
   "exports": {

@@ -160,6 +160,33 @@ export class PgWorkflowStore {
 
   // ---------------------------------------------------------------- starting
 
+  public async insertOne(
+    row: NewWorkflow,
+    client: Queryable = this.pool,
+  ): Promise<{ id: string; deduplicated: boolean }> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const { ids, inserted } = await this.insert([row], client);
+      const id = ids[0] as string;
+      if (inserted.has(id)) {
+        return { id, deduplicated: false };
+      }
+      if (row.id !== null && (await this.exists(row.id, client))) {
+        return { id: row.id, deduplicated: true };
+      }
+      if (row.dedupeKey !== null) {
+        const existing = await this.findActiveByDedupeKey(
+          row.name,
+          row.dedupeKey,
+          client,
+        );
+        if (existing) {
+          return { id: existing, deduplicated: true };
+        }
+      }
+    }
+    throw new Error(`Could not start workflow ${row.name}.`);
+  }
+
   public async insert(
     rows: readonly NewWorkflow[],
     client: Queryable = this.pool,
@@ -312,20 +339,20 @@ export class PgWorkflowStore {
     leaseMs: number,
   ): Promise<{ held: Set<string>; cancelled: Set<string> }> {
     const result = await this.pool.query<{
-      id: string;
+      locked_by: string;
       cancel_requested: boolean;
     }>(
       `UPDATE ${this.w} w
        SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
        FROM (SELECT * FROM unnest($1::uuid[], $2::uuid[]) AS l(id, token) ORDER BY id) l
        WHERE w.id = l.id AND w.locked_by = l.token AND w.status = 'running'
-       RETURNING w.id, w.cancel_requested`,
+       RETURNING w.locked_by, w.cancel_requested`,
       [leases.map((l) => l.id), leases.map((l) => l.token), leaseMs],
     );
     return {
-      held: new Set(result.rows.map((r) => r.id)),
+      held: new Set(result.rows.map((r) => r.locked_by)),
       cancelled: new Set(
-        result.rows.filter((r) => r.cancel_requested).map((r) => r.id),
+        result.rows.filter((r) => r.cancel_requested).map((r) => r.locked_by),
       ),
     };
   }

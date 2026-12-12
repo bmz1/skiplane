@@ -1,5 +1,4 @@
 import type {
-  NewWorkflow,
   PgWorkflowStore,
   SignalResult,
 } from "./internal/pg-workflow-store.js";
@@ -68,7 +67,7 @@ interface Deps {
   definitions: ReadonlyMap<string, AnyWorkflowDefinition>;
   defaultMaxAttempts: number;
   telemetry?: SkiplaneTelemetry;
-  ensureMigrations: () => Promise<void>;
+  ensureMigrations: (client?: Queryable) => Promise<void>;
   assertOpen: (operation: string) => void;
 }
 
@@ -129,7 +128,7 @@ export class WorkflowClient<const W extends readonly AnyWorkflowDefinition[]> {
       parentId: null,
       parentStepKey: null,
     };
-    await this.deps.ensureMigrations();
+    await this.deps.ensureMigrations(options.client);
     const telemetry = this.deps.telemetry;
     if (telemetry) {
       return traced(
@@ -140,10 +139,9 @@ export class WorkflowClient<const W extends readonly AnyWorkflowDefinition[]> {
           count: 1,
         }),
         (scope) =>
-          this.insertOne(
-            definition,
+          this.deps.store.insertOne(
             { ...row, traceContext: scope.carrier },
-            options,
+            options.client,
           ),
         (result) => ({
           outcome: result.deduplicated ? "deduplicated" : "completed",
@@ -151,41 +149,7 @@ export class WorkflowClient<const W extends readonly AnyWorkflowDefinition[]> {
         }),
       );
     }
-    return this.insertOne(definition, row, options);
-  }
-
-  private async insertOne(
-    definition: AnyWorkflowDefinition,
-    row: NewWorkflow,
-    options: StartWorkflowOptions,
-  ): Promise<StartWorkflowResult> {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      const { ids, inserted } = await this.deps.store.insert(
-        [row],
-        options.client,
-      );
-      const id = ids[0] as string;
-      if (inserted.has(id)) {
-        return { id, deduplicated: false };
-      }
-      if (
-        options.id !== undefined &&
-        (await this.deps.store.exists(options.id, options.client))
-      ) {
-        return { id: options.id, deduplicated: true };
-      }
-      if (row.dedupeKey !== null) {
-        const existing = await this.deps.store.findActiveByDedupeKey(
-          definition.name,
-          row.dedupeKey,
-          options.client,
-        );
-        if (existing) {
-          return { id: existing, deduplicated: true };
-        }
-      }
-    }
-    throw new Error(`Could not start workflow ${definition.name}.`);
+    return this.deps.store.insertOne(row, options.client);
   }
 
   /**
@@ -206,7 +170,7 @@ export class WorkflowClient<const W extends readonly AnyWorkflowDefinition[]> {
       throw new TypeError("A signal name must be a non-empty string.");
     }
     const encoded = encodeStepOutput(payload);
-    await this.deps.ensureMigrations();
+    await this.deps.ensureMigrations(options.client);
     return this.deps.store.signal(
       id,
       name,

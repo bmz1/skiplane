@@ -1,5 +1,6 @@
 import { Cron } from "croner";
 import type { Pool, PoolClient } from "pg";
+import type { Queryable } from "../types.js";
 
 import type { SafeEmitter } from "./emitter.js";
 import type { NewJob, PgQueueStore } from "./pg-store.js";
@@ -197,7 +198,9 @@ export class Scheduler {
   }
 
   /** Upserts the declared schedules once per process. */
-  public sync(): Promise<void> {
+  public sync(client?: Queryable): Promise<void> {
+    // A caller-owned transaction may roll back. Never memoize its upserts.
+    if (client && !this.synced) return this.upsert(client);
     this.synced ??= this.upsert().catch((error: unknown) => {
       this.synced = undefined;
       throw error;
@@ -216,22 +219,28 @@ export class Scheduler {
     return this.ticking;
   }
 
-  private async upsert(): Promise<void> {
+  private async upsert(client: Queryable = this.pool): Promise<void> {
     if (this.schedules.length === 0) {
       return;
     }
     await this.beforeSync();
-    const { rows } = await this.pool.query<{ now: Date }>(
-      "SELECT NOW() AS now",
-    );
+    const { rows } = await client.query<{ now: Date }>("SELECT NOW() AS now");
     const now = rows[0]?.now ?? new Date();
     const s = this.schedules;
     // A changed pattern or zone restarts the cursor from now; anything else
     // (payload, options) keeps it, so a deploy doesn't skip or repeat ticks.
     // Without the `target` column (schema < 7) every schedule is a job one.
-    const targets = this.hasTargets();
+    const targets =
+      client === this.pool
+        ? this.hasTargets()
+        : (
+            await client.query(
+              "SELECT 1 FROM pg_attribute WHERE attrelid=$1::regclass AND attname='target' AND NOT attisdropped",
+              [this.table],
+            )
+          ).rowCount === 1;
     const target = (prefix: string) => (targets ? `${prefix}target, ` : "");
-    await this.pool.query(
+    await client.query(
       `INSERT INTO ${this.table} AS s
          (name, ${target("")}kind, cron, timezone, payload, priority, max_attempts,
           catch_up, overlap, next_run_at)
