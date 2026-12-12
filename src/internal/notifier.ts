@@ -86,6 +86,8 @@ export class Notifier {
     let client: PoolClient | undefined;
     try {
       client = await this.pool.connect();
+      // pg can lend us the same object again after a clean UNLISTEN.
+      this.released.delete(client);
       client.on("notification", this.dispatch);
       client.on("error", (error) => this.drop(client, error));
       await client.query(`LISTEN ${quoteIdentifier(this.channel)}`);

@@ -203,7 +203,6 @@ describe("schedules", () => {
     const rows = await jobs(table);
     const ticks = rows.map((r) => r.available_at.getTime());
     expect(new Set(ticks).size).toBe(ticks.length);
-    console.log(rows.map((r) => r.available_at.toISOString()));
     expect(ticks.every((t) => t % 1000 === 0)).toBe(true);
     expect(rows.length).toBe(runs.length);
     expect(rows[0]).toMatchObject({
@@ -321,6 +320,14 @@ describe("schedules", () => {
     expect(triggered).toMatchObject({ deduplicated: false });
     expect(await app.triggerSchedule("missing")).toBeNull();
 
+    await testPool.query(
+      `UPDATE "${table}_schedules" SET next_run_at = NOW() - INTERVAL '1 hour' WHERE name='hourly'`,
+    );
+    const due = await schedule(table, "hourly");
+    expect(await app.resumeSchedule("hourly")).toBe(true);
+    expect((await schedule(table, "hourly")).next_run_at).toEqual(
+      due.next_run_at,
+    );
     expect(await app.pauseSchedule("hourly")).toBe(true);
     await testPool.query(
       `UPDATE "${table}_schedules" SET next_run_at = NOW() - INTERVAL '1 hour'`,

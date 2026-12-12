@@ -3,7 +3,7 @@ import type { Pool } from "pg";
 
 import { DuplicateJobError } from "../errors.js";
 import type { Job, JobStatus, Queryable, QueueMetrics } from "../types.js";
-import { derivedIdentifier, quoteIdentifier } from "./sql.js";
+import { clampInt, derivedIdentifier, quoteIdentifier } from "./sql.js";
 
 export interface JobRow {
   id: string;
@@ -47,7 +47,8 @@ export interface NewJob {
 interface Settle {
   lease: Lease;
   outcome: "completed" | "remove" | "failed" | "retry";
-  delayMs: number;
+  /** Null on handoff preserves the original schedule and queue position. */
+  delayMs: number | null;
   lastError: string | null;
   countAttempt: boolean;
   resolve: (settled: boolean) => void;
@@ -72,6 +73,45 @@ export class PgQueueStore {
   ) {
     this.table = quoteIdentifier(tableName);
     this.channel = derivedIdentifier(tableName, "skiplane");
+  }
+
+  /** A producer batch shares all options. Only ids and payloads vary. */
+  public async insertKind(
+    job: NewJob,
+    payloads: readonly unknown[],
+    client: Queryable = this.pool,
+  ): Promise<string[]> {
+    const ids = payloads.map(() => randomUUID());
+    const single = ids.length === 1;
+    const encode = (value: unknown) => JSON.stringify(value ?? null);
+    const input = single
+      ? "VALUES ($1::uuid, $2::jsonb)"
+      : "SELECT id, data::jsonb FROM unnest($1::uuid[], $2::text[]) AS u(id, data)";
+    // One notification per kind and statement, including inside a transaction.
+    const result = await client.query(
+      `WITH input(id, payload) AS (${input}), ins AS (
+         INSERT INTO ${this.table}
+           (id, kind, payload, status, priority, max_attempts, dedupe_key, available_at)
+         SELECT id, $3, payload, 'queued', $4, $5, $6,
+                COALESCE($7::timestamptz, NOW() + $8::bigint * INTERVAL '1 millisecond')
+         FROM input
+         ${single ? "ON CONFLICT DO NOTHING" : ""}
+         RETURNING available_at
+       )
+       SELECT CASE WHEN available_at <= NOW() THEN pg_notify($9, $3) END FROM ins LIMIT 1`,
+      [
+        single ? ids[0] : ids,
+        single ? encode(payloads[0]) : payloads.map(encode),
+        job.kind,
+        job.priority,
+        job.maxAttempts,
+        job.dedupeKey,
+        job.runAt,
+        job.delayMs,
+        this.channel,
+      ],
+    );
+    return result.rowCount ? ids : [];
   }
 
   /**
@@ -148,24 +188,22 @@ export class PgQueueStore {
     limit: number,
     leaseMs: number,
   ): Promise<JobRow[]> {
+    // One kind can use the claim index directly without a lateral join
+    // or a second sort. For several kinds, merge just the top N per kind.
+    const single = kinds.length === 1;
+    const candidates = `SELECT id, priority, available_at, created_at FROM ${this.table}
+      WHERE status = 'queued' AND kind = ${single ? "$1" : "k.kind"} AND available_at <= NOW()
+      ORDER BY priority DESC, available_at, created_at
+      FOR UPDATE SKIP LOCKED
+      LIMIT $2`;
+    const next = single
+      ? candidates
+      : `SELECT c.id FROM unnest($1::text[]) AS k(kind)
+      CROSS JOIN LATERAL (${candidates}) c
+      ORDER BY c.priority DESC, c.available_at, c.created_at
+      LIMIT $2`;
     const result = await this.pool.query<JobRow>(
-      // One index-ordered scan per kind, merged. A single `kind = ANY(...)`
-      // scan cannot use the claim index for ordering, so Postgres sorts the
-      // whole runnable backlog on every claim (~35 ms at 50k queued rows vs
-      // ~0.2 ms here). Up to kinds × limit rows are locked during the
-      // statement; only `limit` are claimed and the rest unlock at its end.
-      `WITH next AS (
-         SELECT c.id FROM unnest($1::text[]) AS k(kind)
-         CROSS JOIN LATERAL (
-           SELECT id, priority, available_at, created_at FROM ${this.table}
-           WHERE status = 'queued' AND kind = k.kind AND available_at <= NOW()
-           ORDER BY priority DESC, available_at, created_at
-           FOR UPDATE SKIP LOCKED
-           LIMIT $2
-         ) c
-         ORDER BY c.priority DESC, c.available_at, c.created_at
-         LIMIT $2
-       )
+      `WITH next AS (${next})
        UPDATE ${this.table} j
        SET status = 'processing',
            attempts = j.attempts + 1,
@@ -176,7 +214,7 @@ export class PgQueueStore {
        FROM next
        WHERE j.id = next.id
        RETURNING j.*`,
-      [kinds, limit, leaseMs],
+      [single ? kinds[0] : kinds, limit, leaseMs],
     );
     // UPDATE ... RETURNING does not preserve the CTE's order.
     return result.rows.sort(
@@ -224,7 +262,7 @@ export class PgQueueStore {
     return result.rows;
   }
 
-  /** Extends every lease still held; returns the ids that are still ours. */
+  /** Extends every lease still held; returns the tokens that are still ours. */
   public extendLeases(
     leases: readonly Lease[],
     leaseMs: number,
@@ -232,15 +270,15 @@ export class PgQueueStore {
     // Serialized with settle flushes: both lock several job rows, and two
     // multi-row UPDATEs over overlapping rows in different orders can deadlock.
     return this.exclusive(async () => {
-      const result = await this.pool.query<{ id: string }>(
+      const result = await this.pool.query<{ locked_by: string }>(
         `UPDATE ${this.table} j
          SET locked_until = NOW() + ($3 * INTERVAL '1 millisecond'), updated_at = NOW()
          FROM unnest($1::uuid[], $2::uuid[]) AS l(id, token)
          WHERE j.id = l.id AND j.locked_by = l.token AND j.status = 'processing'
-         RETURNING j.id`,
+         RETURNING j.locked_by`,
         [leases.map((l) => l.id), leases.map((l) => l.token), leaseMs],
       );
-      return new Set(result.rows.map((r) => r.id));
+      return new Set(result.rows.map((r) => r.locked_by));
     });
   }
 
@@ -251,6 +289,19 @@ export class PgQueueStore {
       delayMs: 0,
       lastError: null,
       countAttempt: true,
+    });
+  }
+
+  public releaseUnstarted(
+    lease: Lease,
+    lastError: string | null,
+  ): Promise<boolean> {
+    return this.settle({
+      lease,
+      outcome: "retry",
+      delayMs: null,
+      lastError,
+      countAttempt: false,
     });
   }
 
@@ -265,7 +316,7 @@ export class PgQueueStore {
     return this.settle({
       lease,
       outcome: "retry",
-      delayMs: Math.max(0, Math.round(options.delayMs)),
+      delayMs: clampInt("delayMs", Math.round(options.delayMs), 0, 0),
       lastError: options.lastError,
       countAttempt: options.countAttempt,
     });
@@ -305,7 +356,7 @@ export class PgQueueStore {
       try {
         const settled = await this.exclusive(() => this.writeSettles(batch));
         for (const item of batch) {
-          item.resolve(settled.has(item.lease.id));
+          item.resolve(settled.has(item.lease.token));
         }
       } catch (error) {
         for (const item of batch) {
@@ -317,7 +368,7 @@ export class PgQueueStore {
   }
 
   private async writeSettles(batch: readonly Settle[]): Promise<Set<string>> {
-    const result = await this.pool.query<{ id: string }>(
+    const result = await this.pool.query<{ token: string }>(
       `WITH input AS (
          SELECT * FROM unnest(
            $1::uuid[], $2::uuid[], $3::text[], $4::bigint[], $5::text[], $6::boolean[]
@@ -327,40 +378,41 @@ export class PgQueueStore {
          USING input i
          WHERE i.outcome = 'remove'
            AND j.id = i.id AND j.locked_by = i.token AND j.status = 'processing'
-         RETURNING j.id
+         RETURNING i.token
        ), updated AS (
          UPDATE ${this.table} j
          SET status = CASE WHEN i.outcome = 'retry' THEN 'queued' ELSE i.outcome END,
              attempts = j.attempts - CASE WHEN i.outcome = 'retry' AND NOT i.count_attempt THEN 1 ELSE 0 END,
-             available_at = CASE WHEN i.outcome = 'retry'
+             available_at = CASE WHEN i.outcome = 'retry' AND i.delay_ms IS NOT NULL
                                  THEN NOW() + i.delay_ms * INTERVAL '1 millisecond'
                                  ELSE j.available_at END,
+             started_at = CASE WHEN i.delay_ms IS NULL THEN NULL ELSE j.started_at END,
              finished_at = CASE WHEN i.outcome = 'retry' THEN j.finished_at ELSE NOW() END,
              last_error = i.last_error,
              updated_at = NOW(), locked_by = NULL, locked_until = NULL
          FROM input i
          WHERE i.outcome <> 'remove'
            AND j.id = i.id AND j.locked_by = i.token AND j.status = 'processing'
-         RETURNING j.id, j.kind, j.status, j.available_at
+         RETURNING i.token, j.kind, j.status, j.available_at
        ), notified AS MATERIALIZED (
          SELECT COUNT(pg_notify($7, kind)) AS n
          FROM (SELECT DISTINCT kind FROM updated
                WHERE status = 'queued' AND available_at <= NOW()) k
        )
-       SELECT id FROM removed
+       SELECT token FROM removed
        UNION ALL
-       SELECT updated.id FROM updated CROSS JOIN notified`,
+       SELECT updated.token FROM updated CROSS JOIN notified`,
       [
         batch.map((s) => s.lease.id),
         batch.map((s) => s.lease.token),
         batch.map((s) => s.outcome),
         batch.map((s) => s.delayMs),
-        batch.map((s) => s.lastError),
+        batch.map((s) => s.lastError?.replaceAll("\0", "\\0") ?? null),
         batch.map((s) => s.countAttempt),
         this.channel,
       ],
     );
-    return new Set(result.rows.map((r) => r.id));
+    return new Set(result.rows.map((r) => r.token));
   }
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -425,10 +477,11 @@ export class PgQueueStore {
         `DELETE FROM ${this.table}
          WHERE id IN (
            SELECT id FROM ${this.table}
-           WHERE status = ANY($1::text[])
+           WHERE status IN ('completed', 'failed', 'cancelled')
+             AND status = ANY($1::text[])
              AND finished_at < NOW() - ($2 * INTERVAL '1 millisecond')
              AND ($3::text IS NULL OR kind = $3)
-           LIMIT $4
+           LIMIT $4 FOR UPDATE SKIP LOCKED
          )`,
         [
           options.statuses,

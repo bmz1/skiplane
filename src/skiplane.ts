@@ -382,30 +382,35 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
   ): Promise<EnqueueResult> {
     this.assertOpen("enqueue");
     const definition = this.resolve(job);
-    const row = await this.prepare(definition, payload, options);
-    await this.ensureMigrations();
+    const row = await this.prepare(definition, [payload], options);
+    await this.ensureMigrations(options.client);
+    return this.insertOne(row, options.client);
+  }
 
+  private async insertOne(
+    row: NewJob,
+    client?: Queryable,
+  ): Promise<EnqueueResult> {
     // A dedupe hit can race with the existing job finishing: try again.
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const { ids, inserted } = await this.store.insert([row], options.client);
-      const id = ids[0] as string;
-      if (inserted.has(id)) {
+      const [id] = await this.store.insertKind(row, [row.payload], client);
+      if (id) {
         return { id, deduplicated: false };
       }
       if (row.dedupeKey === null) {
-        throw new DuplicateJobError(`Job ${id} could not be inserted.`);
+        throw new DuplicateJobError(`Job ${row.kind} could not be inserted.`);
       }
       const existing = await this.store.findActiveByDedupeKey(
-        definition.name,
+        row.kind,
         row.dedupeKey,
-        options.client,
+        client,
       );
       if (existing) {
         return { id: existing, deduplicated: true };
       }
     }
     throw new DuplicateJobError(
-      `Could not enqueue ${definition.name} with dedupeKey ${row.dedupeKey}.`,
+      `Could not enqueue ${row.kind} with dedupeKey ${row.dedupeKey}.`,
     );
   }
 
@@ -430,12 +435,14 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       return [];
     }
     const definition = this.resolve(job);
-    const rows = await Promise.all(
-      payloads.map((payload) => this.prepare(definition, payload, options)),
+    const inputs = [...payloads];
+    const row = await this.prepare(definition, inputs, options);
+    await this.ensureMigrations(options.client);
+    return this.store.insertKind(
+      { ...row, dedupeKey: null },
+      inputs,
+      options.client,
     );
-    await this.ensureMigrations();
-    const { ids } = await this.store.insert(rows, options.client);
-    return ids;
   }
 
   /** Starts a worker. Call several times for different kinds/concurrency. */
@@ -491,7 +498,9 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       return null;
     }
     const job = PgQueueStore.toJob(row);
-    const schema = this.definitions.get(job.kind)?.schema;
+    const definition = this.definitions.get(job.kind);
+    if (!definition) return null;
+    const schema = definition.schema;
     if (schema) {
       job.payload = await validatePayload(schema, job.payload);
     }
@@ -604,6 +613,10 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
         [name],
       );
       const row = rows[0];
+      if (row && !row.paused) {
+        await client.query("COMMIT");
+        return true;
+      }
       const next = row ? nextTick(row.cron, row.timezone, row.db_now) : null;
       if (row && next) {
         await client.query(
@@ -646,7 +659,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     options: { client?: Queryable } = {},
   ): Promise<EnqueueResult | null> {
     this.assertOpen("triggerSchedule");
-    await this.ensureSchedules();
+    await this.ensureSchedules(options.client);
     const client = options.client ?? this.pool;
     const { rows } = await client.query<ScheduleRow>(
       `SELECT * FROM ${this.schedulesTable} WHERE name = $1`,
@@ -657,31 +670,18 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
       return null;
     }
     const dedupeKey = row.overlap === "skip" ? overlapKey(row.name) : null;
-    const { ids, inserted } = await this.store.insert(
-      [
-        {
-          kind: row.kind,
-          payload: row.payload,
-          priority: row.priority,
-          maxAttempts: row.max_attempts,
-          dedupeKey,
-          runAt: null,
-          delayMs: 0,
-        },
-      ],
+    return this.insertOne(
+      {
+        kind: row.kind,
+        payload: row.payload,
+        priority: row.priority,
+        maxAttempts: row.max_attempts,
+        dedupeKey,
+        runAt: null,
+        delayMs: 0,
+      },
       client,
     );
-    const id = ids[0] as string;
-    if (inserted.has(id) || dedupeKey === null) {
-      return { id, deduplicated: false };
-    }
-    const existing = await this.store.findActiveByDedupeKey(
-      row.kind,
-      dedupeKey,
-      client,
-    );
-    // The active run finished in between: it's fine to report no new run.
-    return { id: existing ?? id, deduplicated: true };
   }
 
   /** Stops all workers, closes the LISTEN connection and an owned pool. */
@@ -718,7 +718,7 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
 
   private async prepare(
     definition: AnyJobDefinition,
-    payload: unknown,
+    inputs: readonly unknown[],
     options: EnqueueOptions,
   ): Promise<NewJob> {
     if (options.runAt && options.delayMs !== undefined) {
@@ -732,11 +732,16 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
         SKIP_ENQUEUE_VALIDATION
       ]
     ) {
-      await validatePayload(definition.schema, payload);
+      const schema = definition.schema;
+      if (inputs.length === 1) await validatePayload(schema, inputs[0]);
+      else
+        await Promise.all(
+          inputs.map((value) => validatePayload(schema, value)),
+        );
     }
     return {
       kind: definition.name,
-      payload,
+      payload: inputs[0],
       priority: clampInt(
         "priority",
         options.priority,
@@ -757,13 +762,16 @@ export class Skiplane<const J extends readonly AnyJobDefinition[]>
     };
   }
 
-  private ensureMigrations(): Promise<void> {
-    return this.migrations.ensure({ apply: this.settings.autoMigrate });
+  private ensureMigrations(client?: Queryable): Promise<void> {
+    return this.migrations.ensure({ apply: this.settings.autoMigrate, client });
   }
 
-  private async ensureSchedules(): Promise<void> {
-    await this.schedulesMigrations.ensure({ apply: this.settings.autoMigrate });
-    await this.scheduler?.sync();
+  private async ensureSchedules(client?: Queryable): Promise<void> {
+    await this.schedulesMigrations.ensure({
+      apply: this.settings.autoMigrate,
+      client,
+    });
+    await this.scheduler?.sync(client);
   }
 
   /** Checks what can be checked synchronously; payloads are validated before the first sync. */

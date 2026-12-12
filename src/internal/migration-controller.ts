@@ -1,4 +1,5 @@
 import type { Pool } from "pg";
+import type { Queryable } from "../types.js";
 
 import { SchemaNotMigratedError } from "../errors.js";
 import { schedulesTableName } from "./scheduler.js";
@@ -151,8 +152,37 @@ export class MigrationController {
    * `apply: true` runs pending migrations. `apply: false` only verifies that
    * they were applied, possibly by another process (deploy step).
    */
-  public async ensure({ apply }: { apply: boolean }): Promise<void> {
+  public async ensure({
+    apply,
+    client,
+  }: {
+    apply: boolean;
+    client?: Queryable;
+  }): Promise<void> {
     if (this.complete) {
+      return;
+    }
+    if (client && client !== this.pool) {
+      // The caller may already hold the last pool connection. Never cache
+      // migration state observed inside a transaction that could roll back.
+      if (!apply) return this.verify(client);
+      if ((await this.currentVersion(client)) >= this.latestId) return;
+      // One atomic statement works both inside and outside BEGIN. Identifiers
+      // are validated at construction and all migration names are constants.
+      const table = this.migrationsTable;
+      const steps = this.migrations.map(
+        ({ id, name, statements }) =>
+          `IF NOT EXISTS (SELECT 1 FROM ${table} WHERE id = ${id}) THEN
+           ${statements.join(";\n")};
+           INSERT INTO ${table} (id, name) VALUES (${id}, '${name}');
+         END IF;`,
+      );
+      await client.query(`DO $migrate$
+        BEGIN
+          PERFORM pg_advisory_xact_lock(hashtext('skiplane'), hashtext('${table}'));
+          ${createMigrationsTableSql(table)};
+          ${steps.join("\n")}
+        END $migrate$`);
       return;
     }
     this.pending ??= (apply ? this.applyAll() : this.verify())
@@ -171,22 +201,22 @@ export class MigrationController {
     await this.ensure({ apply: true });
   }
 
-  private async currentVersion(): Promise<number> {
-    const exists = await this.pool.query<{ exists: boolean }>(
+  private async currentVersion(client: Queryable = this.pool): Promise<number> {
+    const exists = await client.query<{ exists: boolean }>(
       "SELECT to_regclass($1) IS NOT NULL AS exists",
       [this.migrationsTable],
     );
     if (!exists.rows[0]?.exists) {
       return 0;
     }
-    const result = await this.pool.query<{ max: number | null }>(
+    const result = await client.query<{ max: number | null }>(
       `SELECT MAX(id) AS max FROM ${this.migrationsTable}`,
     );
     return result.rows[0]?.max ?? 0;
   }
 
-  private async verify(): Promise<void> {
-    const currentVersion = await this.currentVersion();
+  private async verify(client?: Queryable): Promise<void> {
+    const currentVersion = await this.currentVersion(client);
     if (currentVersion < this.requiredVersion) {
       throw new SchemaNotMigratedError({
         currentVersion,

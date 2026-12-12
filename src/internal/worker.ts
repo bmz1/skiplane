@@ -182,9 +182,9 @@ export class Worker implements AsyncDisposable {
             // stop() fired while claim() was in flight: hand jobs back unstarted.
             await Promise.allSettled(
               rows.map((row) =>
-                config.store.reschedule(
+                config.store.releaseUnstarted(
                   { id: row.id, token: row.locked_by as string },
-                  { delayMs: 0, lastError: null, countAttempt: false },
+                  row.last_error,
                 ),
               ),
             );
@@ -284,6 +284,7 @@ export class Worker implements AsyncDisposable {
   }
 
   private async renewLeases(): Promise<void> {
+    this.abortExpiredLeases();
     // A slow renewal must not pile up behind the next tick.
     if (this.renewing) {
       return;
@@ -300,7 +301,7 @@ export class Worker implements AsyncDisposable {
         this.config.leaseMs,
       );
       for (const job of snapshot) {
-        if (held.has(job.lease.id)) {
+        if (held.has(job.lease.token)) {
           job.leaseExpiresAt = sentAt + this.config.leaseMs;
         } else {
           job.abort.abort(
@@ -313,11 +314,14 @@ export class Worker implements AsyncDisposable {
     } finally {
       this.renewing = false;
     }
+  }
+
+  private abortExpiredLeases(): void {
     // If renewals keep failing (DB unreachable, partition), another worker may
     // already have re-claimed the job: tell the handler to stop rather than
     // run it twice concurrently without knowing.
     const now = performance.now();
-    for (const job of snapshot) {
+    for (const job of this.running.values()) {
       if (now >= job.leaseExpiresAt && !job.abort.signal.aborted) {
         job.abort.abort(
           new LeaseLostError(
@@ -334,7 +338,7 @@ export class Worker implements AsyncDisposable {
       abort: new AbortController(),
       leaseExpiresAt,
     } as RunningJob;
-    this.running.set(row.id, entry);
+    this.running.set(entry.lease.token, entry);
     entry.promise = this.process(row, entry)
       .catch((error: unknown) => {
         // Persisting the outcome failed (e.g. DB down). The lease will expire
@@ -342,7 +346,7 @@ export class Worker implements AsyncDisposable {
         this.config.events.emit("error", { error });
       })
       .finally(() => {
-        this.running.delete(row.id);
+        this.running.delete(entry.lease.token);
         this.wakeup.notify();
       });
   }
@@ -377,6 +381,13 @@ export class Worker implements AsyncDisposable {
       return;
     }
 
+    if (abort.signal.aborted) {
+      if (abort.signal.reason instanceof LeaseLostError)
+        return this.leaseLost(lease);
+      if (!(await store.releaseUnstarted(lease, row.last_error)))
+        this.leaseLost(lease);
+      return;
+    }
     events.emit("jobStarted", { job });
 
     const timeoutMs =

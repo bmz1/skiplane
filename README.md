@@ -237,6 +237,12 @@ await skiplane.enqueue(remind, { at: "2026-12-24T18:00:00Z" }); // string
 <details open>
 <summary><b>Transactional enqueue (outbox pattern)</b></summary>
 
+For frequent transactional enqueues, call `await skiplane.runMigrations()`
+at startup (or `verifyMigrations()` with `autoMigrate: false`). Otherwise,
+first-use schema checks use the supplied client and repeat until the instance
+has verified the schema outside a caller-owned transaction. This keeps a
+rollback from leaving the instance with stale migration state.
+
 Pass the client of your transaction. The job, and the `NOTIFY` that wakes
 workers, become visible only on `COMMIT`. On `ROLLBACK`, nothing happened.
 
@@ -582,7 +588,7 @@ With `autoMigrate: false` the schema is only read; see
 | `enqueue(job \| name, payload, options?)` | `{ id, deduplicated }` | Options: `runAt`, `delayMs`, `priority`, `maxAttempts`, `dedupeKey`, `client`. |
 | `enqueueMany(job \| name, payloads, options?)` | `string[]` | One `INSERT`. Same options except `dedupeKey`. |
 | `work(options?)` | `Worker` | Options: `kinds`, `concurrency` (default 1), `pollIntervalMs`, `signal`. |
-| `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema. |
+| `getJob(id)` | `Job \| null` | Payload decoded with the kind's schema. Returns `null` for missing rows and kinds this instance hasn't registered. |
 | `cancel(id)` | `boolean` | `queued` becomes `cancelled`. |
 | `retry(id, { runAt?, delayMs? }?)` | `boolean` | `failed`/`cancelled` becomes `queued`, with attempts reset. |
 | `prune({ olderThanMs, statuses?, kind?, batchSize? })` | `number` | Statuses default to `completed` and `cancelled`. |
